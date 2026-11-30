@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+web/node_modules/
+web/dist/
+server/.venv/
+server/__pycache__/
+**/__pycache__/
+*.pyc
+
+# Local database & runtime state
+server/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/
+*.log
