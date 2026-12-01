@@ -5,13 +5,17 @@ const KEYS = {
   sound: 'halve_sound_v1',
   playerId: 'halve_pid_v1',
   nickname: 'halve_nick_v1',
-  dailyPrefix: 'halve_daily_v1_',
+  dailyPrefix: 'halve_daily_v2_',
   streak: 'halve_streak_v1',
   lastDayPlayed: 'halve_last_day_v1',
   bestEndlessScore: 'halve_endless_best_score_v1',
   bestEndlessStreak: 'halve_endless_best_streak_v1',
+  bestBlitzScore: 'halve_blitz_best_score_v1',
+  bestBlitzCuts: 'halve_blitz_best_cuts_v1',
   hasPlayedBefore: 'halve_onboarded_v1',
 };
+
+const VALID_THEMES: ThemeMode[] = ['paper', 'neon', 'washi', 'blueprint'];
 
 export function getPlayerId(): string {
   let id = localStorage.getItem(KEYS.playerId);
@@ -31,8 +35,8 @@ export function saveNickname(name: string) {
 }
 
 export function loadTheme(): ThemeMode {
-  const saved = localStorage.getItem(KEYS.theme);
-  return saved === 'neon' ? 'neon' : 'paper';
+  const saved = localStorage.getItem(KEYS.theme) as ThemeMode | null;
+  return saved && VALID_THEMES.includes(saved) ? saved : 'paper';
 }
 
 export function saveTheme(theme: ThemeMode) {
@@ -102,10 +106,19 @@ export function loadBestEndless(): { score: number; streak: number } {
 
 export function saveBestEndless(score: number, streak: number) {
   const prev = loadBestEndless();
-  if (score > prev.score) {
-    localStorage.setItem(KEYS.bestEndlessScore, String(score));
-  }
-  if (streak > prev.streak) {
-    localStorage.setItem(KEYS.bestEndlessStreak, String(streak));
-  }
+  if (score > prev.score) localStorage.setItem(KEYS.bestEndlessScore, String(score));
+  if (streak > prev.streak) localStorage.setItem(KEYS.bestEndlessStreak, String(streak));
+}
+
+export function loadBestBlitz(): { score: number; cuts: number } {
+  return {
+    score: Number(localStorage.getItem(KEYS.bestBlitzScore) || '0'),
+    cuts: Number(localStorage.getItem(KEYS.bestBlitzCuts) || '0'),
+  };
+}
+
+export function saveBestBlitz(score: number, cuts: number) {
+  const prev = loadBestBlitz();
+  if (score > prev.score) localStorage.setItem(KEYS.bestBlitzScore, String(score));
+  if (cuts > prev.cuts) localStorage.setItem(KEYS.bestBlitzCuts, String(cuts));
 }

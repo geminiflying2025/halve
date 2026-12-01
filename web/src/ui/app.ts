@@ -3,15 +3,21 @@ import {
   add,
   dist,
   findParallelIdealCut,
+  findPivotedIdealCut,
   makePiece,
   normalize,
+  rotateVec,
   scale,
   segmentCrossesPolygon,
   splitPiece,
   sub,
 } from '../engine/geometry.ts';
 import { getDayNumber, getTodayUtcKey, msUntilNextUtcDay } from '../engine/prng.ts';
-import { generateDailyPuzzles, generateEndlessPuzzle } from '../engine/puzzles.ts';
+import {
+  generateBlitzPuzzle,
+  generateDailyPuzzles,
+  generateEndlessPuzzle,
+} from '../engine/puzzles.ts';
 import { GameRenderer, type IdealCutOverlay } from '../engine/renderer.ts';
 import {
   fetchDailyStats,
@@ -19,17 +25,20 @@ import {
   submitDailyRun,
   submitEndlessScore,
 } from '../game/api.ts';
+import { downloadSharePoster } from '../game/poster.ts';
 import { buildShareText, evaluateCut, getOverallRank } from '../game/scoring.ts';
 import {
   getNickname,
   getPlayerId,
   hasOnboarded,
+  loadBestBlitz,
   loadBestEndless,
   loadDailyProgress,
   loadDailyStreak,
   loadSoundEnabled,
   loadTheme,
   markOnboarded,
+  saveBestBlitz,
   saveBestEndless,
   saveDailyProgress,
   saveNickname,
@@ -51,12 +60,20 @@ import type {
 } from '../game/types.ts';
 import { ICONS } from './icons.ts';
 
+const THEME_META: Array<{ id: ThemeMode; label: string; bgHex: string }> = [
+  { id: 'paper', label: 'Warm Paper', bgHex: '#F3EEE3' },
+  { id: 'neon', label: 'Neon Glass', bgHex: '#070911' },
+  { id: 'washi', label: 'Kyoto Washi', bgHex: '#EBEFE2' },
+  { id: 'blueprint', label: 'Blueprint', bgHex: '#0B1E3B' },
+];
+
 export class HalveApp {
   private root: HTMLElement;
   private canvas!: HTMLCanvasElement;
   private renderer!: GameRenderer;
 
   private theme: ThemeMode = loadTheme();
+  private themePopoverOpen = false;
   private soundOn: boolean = loadSoundEnabled();
   private mode: GameMode = 'daily';
 
@@ -78,6 +95,20 @@ export class HalveApp {
   private endlessGameOver = false;
   private endlessSubmitted = false;
 
+  // Blitz 60s state
+  private blitzSeed = Math.floor(Date.now() / 1000);
+  private blitzRound = 1;
+  private blitzTimeLeft = 60.0;
+  private blitzStarted = false;
+  private blitzOver = false;
+  private blitzScore = 0;
+  private blitzStreak = 0;
+  private blitzMaxStreak = 0;
+  private blitzCuts = 0;
+  private blitzErrors: number[] = [];
+  private blitzLastWholeSec = 60;
+  private blitzAutoTimer: number | null = null;
+
   // Active round state
   private currentPuzzle!: PuzzleDef;
   private pieces: Piece[] = [];
@@ -85,6 +116,7 @@ export class HalveApp {
   private cutsMade = 0;
   private completedCuts: CutLine[] = [];
   private idealCut: IdealCutOverlay | null = null;
+  private shapeAngle = 0;
   private roundDone = false;
   private lastResult: RoundResult | null = null;
   private showPercentages = false;
@@ -99,9 +131,11 @@ export class HalveApp {
   private activePointerId: number | null = null;
   private dragStart: Vec2 | null = null;
   private dragEnd: Vec2 | null = null;
+  private lastCardinalBucket: number | null = null;
 
   // Modal state
-  private activeModal: 'none' | 'dailySummary' | 'endlessOver' | 'leaderboard' = 'none';
+  private activeModal: 'none' | 'dailySummary' | 'endlessOver' | 'blitzOver' | 'leaderboard' =
+    'none';
   private leaderboardEntries: LeaderboardEntry[] = [];
   private todayGlobalPlayers = 0;
   private todayGlobalAvg: number | null = null;
@@ -151,14 +185,26 @@ export class HalveApp {
     this.theme = theme;
     document.documentElement.setAttribute('data-theme', theme);
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) {
-      meta.setAttribute('content', theme === 'neon' ? '#070911' : '#F3EEE3');
+    const info = THEME_META.find((t) => t.id === theme);
+    if (meta && info) {
+      meta.setAttribute('content', info.bgHex);
     }
     sound.setTheme(theme);
     saveTheme(theme);
   }
 
   private renderShell() {
+    const themeOptionsHtml = THEME_META.map(
+      (t) => `
+      <button class="theme-option ${t.id === this.theme ? 'active' : ''}" data-theme-id="${t.id}">
+        <span class="theme-option-left">
+          <span class="swatch swatch-${t.id}"></span>
+          <span>${t.label}</span>
+        </span>
+        <span class="theme-check">${t.id === this.theme ? ICONS.check : ''}</span>
+      </button>`
+    ).join('');
+
     this.root.innerHTML = `
       <header class="topbar">
         <div class="brand">
@@ -172,12 +218,14 @@ export class HalveApp {
         <nav class="mode-switch" aria-label="Game Mode">
           <button class="mode-btn active" data-mode="daily">Daily</button>
           <button class="mode-btn" data-mode="endless">Endless</button>
+          <button class="mode-btn" data-mode="blitz">Blitz</button>
         </nav>
 
         <div class="controls">
           <button class="icon-btn" id="btn-leaderboard" title="Global Leaderboard" aria-label="Leaderboard">${ICONS.trophy}</button>
-          <button class="icon-btn" id="btn-theme" title="Switch Theme" aria-label="Switch Theme"></button>
+          <button class="icon-btn" id="btn-theme" title="Studio Themes" aria-label="Studio Themes">${ICONS.palette}</button>
           <button class="icon-btn" id="btn-sound" title="Toggle Sound" aria-label="Toggle Sound"></button>
+          <div class="theme-popover" id="theme-popover">${themeOptionsHtml}</div>
         </div>
       </header>
 
@@ -201,20 +249,34 @@ export class HalveApp {
   }
 
   private syncTopControls() {
-    const themeBtn = this.root.querySelector('#btn-theme') as HTMLButtonElement;
     const soundBtn = this.root.querySelector('#btn-sound') as HTMLButtonElement;
     const tag = this.root.querySelector('#brand-tag') as HTMLElement;
 
-    themeBtn.innerHTML = this.theme === 'paper' ? ICONS.moon : ICONS.sun;
-    themeBtn.title = this.theme === 'paper' ? 'Switch to Neon Glass' : 'Switch to Warm Paper';
     soundBtn.innerHTML = this.soundOn ? ICONS.soundOn : ICONS.soundOff;
     tag.textContent =
-      this.mode === 'daily' ? `№ ${String(this.dayNumber).padStart(2, '0')}` : 'ARCADE';
+      this.mode === 'daily'
+        ? `№ ${String(this.dayNumber).padStart(2, '0')}`
+        : this.mode === 'blitz'
+          ? '60S'
+          : 'ARCADE';
 
     this.root.querySelectorAll('.mode-btn').forEach((btn) => {
       const m = btn.getAttribute('data-mode');
       btn.classList.toggle('active', m === this.mode);
     });
+
+    this.root.querySelectorAll('.theme-option').forEach((btn) => {
+      const id = btn.getAttribute('data-theme-id');
+      const isAct = id === this.theme;
+      btn.classList.toggle('active', isAct);
+      const checkSlot = btn.querySelector('.theme-check');
+      if (checkSlot) checkSlot.innerHTML = isAct ? ICONS.check : '';
+    });
+  }
+
+  private setThemePopover(open: boolean) {
+    this.themePopoverOpen = open;
+    this.root.querySelector('#theme-popover')?.classList.toggle('open', open);
   }
 
   private bindEvents() {
@@ -228,9 +290,24 @@ export class HalveApp {
       });
     });
 
-    this.root.querySelector('#btn-theme')?.addEventListener('click', () => {
-      this.applyTheme(this.theme === 'paper' ? 'neon' : 'paper');
-      this.syncTopControls();
+    this.root.querySelector('#btn-theme')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setThemePopover(!this.themePopoverOpen);
+    });
+
+    this.root.querySelectorAll('.theme-option').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const id = btn.getAttribute('data-theme-id') as ThemeMode;
+        this.applyTheme(id);
+        this.syncTopControls();
+        this.setThemePopover(false);
+        sound.playAngleTick();
+      });
+    });
+
+    document.addEventListener('click', () => {
+      if (this.themePopoverOpen) this.setThemePopover(false);
     });
 
     this.root.querySelector('#btn-sound')?.addEventListener('click', () => {
@@ -255,14 +332,16 @@ export class HalveApp {
     this.canvas.addEventListener('pointercancel', (e) => this.onPointerCancel(e));
 
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && this.activeModal !== 'none') {
-        this.closeModal();
+      if (e.key === 'Escape') {
+        if (this.themePopoverOpen) this.setThemePopover(false);
+        else if (this.activeModal !== 'none') this.closeModal();
         return;
       }
       if (
         (e.key === ' ' || e.key === 'Enter') &&
         this.activeModal === 'none' &&
-        this.roundDone
+        this.roundDone &&
+        this.mode !== 'blitz'
       ) {
         e.preventDefault();
         this.advanceRound();
@@ -270,7 +349,15 @@ export class HalveApp {
     });
   }
 
+  private clearBlitzAutoTimer() {
+    if (this.blitzAutoTimer) {
+      window.clearTimeout(this.blitzAutoTimer);
+      this.blitzAutoTimer = null;
+    }
+  }
+
   private switchMode(nextMode: GameMode) {
+    this.clearBlitzAutoTimer();
     this.closeModal();
     this.mode = nextMode;
     this.syncTopControls();
@@ -283,8 +370,10 @@ export class HalveApp {
         this.dailyIndex = this.dailyProgress.results.length;
         this.loadPuzzle(this.dailyPuzzles[this.dailyIndex]);
       }
-    } else {
+    } else if (nextMode === 'endless') {
       this.startEndlessRun();
+    } else {
+      this.startBlitzRun();
     }
   }
 
@@ -301,14 +390,31 @@ export class HalveApp {
     this.loadPuzzle(generateEndlessPuzzle(this.endlessLevel, this.endlessSeed));
   }
 
+  private startBlitzRun() {
+    this.clearBlitzAutoTimer();
+    this.blitzSeed = Math.floor(Date.now() / 1000) + Math.floor(Math.random() * 9999);
+    this.blitzRound = 1;
+    this.blitzTimeLeft = 60.0;
+    this.blitzStarted = false;
+    this.blitzOver = false;
+    this.blitzScore = 0;
+    this.blitzStreak = 0;
+    this.blitzMaxStreak = 0;
+    this.blitzCuts = 0;
+    this.blitzErrors = [];
+    this.blitzLastWholeSec = 60;
+    this.loadPuzzle(generateBlitzPuzzle(this.blitzRound, this.blitzSeed));
+  }
+
   private loadPuzzle(puzzle: PuzzleDef) {
     this.currentPuzzle = puzzle;
-    const piece = makePiece(puzzle.outer, puzzle.holes, 0);
+    const piece = makePiece(puzzle.outer, puzzle.holes, 0, puzzle.heavyCores ?? []);
     this.pieces = [piece];
     this.totalArea = piece.area;
     this.cutsMade = 0;
     this.completedCuts = [];
     this.idealCut = null;
+    this.shapeAngle = 0;
     this.roundDone = false;
     this.lastResult = null;
     this.showPercentages = false;
@@ -317,6 +423,7 @@ export class HalveApp {
     this.dragging = false;
     this.dragStart = null;
     this.dragEnd = null;
+    this.lastCardinalBucket = null;
     this.renderer.clearEffects();
 
     this.renderHud();
@@ -325,21 +432,28 @@ export class HalveApp {
 
   private renderRatioRuler(targets: number[]): string {
     const slices = targets
-      .map(
-        (t) =>
-          `<span class="ratio-slice" style="flex:${t}">${Math.round(t)}%</span>`
-      )
+      .map((t) => `<span class="ratio-slice" style="flex:${t}">${Math.round(t)}%</span>`)
       .join('');
     return `<div class="ratio-ruler" aria-label="Target ratio">${slices}</div>`;
+  }
+
+  private renderMechanicTag(p: PuzzleDef): string {
+    if (p.cutsRequired > 1) {
+      return `<span class="mechanic-tag">CUT ${Math.min(this.cutsMade + 1, p.cutsRequired)}/${p.cutsRequired}</span>`;
+    }
+    if (p.pin) return `<span class="mechanic-tag">${ICONS.pin} PIVOT</span>`;
+    if (p.heavyCores && p.heavyCores.length > 0) {
+      return `<span class="mechanic-tag">2× MASS</span>`;
+    }
+    if (p.holes.length > 0) return `<span class="mechanic-tag">VOID</span>`;
+    if (p.rotationSpeed) return `<span class="mechanic-tag">SPIN</span>`;
+    return '';
   }
 
   private renderHud() {
     const hud = this.root.querySelector('#hud') as HTMLElement;
     const p = this.currentPuzzle;
-    const cutPill =
-      p.cutsRequired > 1
-        ? `<span class="cut-badge">CUT ${Math.min(this.cutsMade + 1, p.cutsRequired)}/${p.cutsRequired}</span>`
-        : '';
+    const tag = this.renderMechanicTag(p);
 
     if (this.mode === 'daily') {
       const segs = this.dailyPuzzles
@@ -361,10 +475,10 @@ export class HalveApp {
           <span class="puzzle-kicker">0${this.dailyIndex + 1}/05</span>
           <span class="puzzle-title">${p.title}</span>
           ${this.renderRatioRuler(p.targets)}
-          ${cutPill}
+          ${tag}
         </div>
       `;
-    } else {
+    } else if (this.mode === 'endless') {
       const heartsHtml = [0, 1, 2]
         .map(
           (i) =>
@@ -384,9 +498,46 @@ export class HalveApp {
           <span class="puzzle-kicker">LV.${String(this.endlessLevel).padStart(2, '0')}</span>
           <span class="puzzle-title">${p.title}</span>
           ${this.renderRatioRuler(p.targets)}
-          ${cutPill}
+          ${tag}
         </div>
       `;
+    } else {
+      // Blitz 60s HUD
+      const urgent = this.blitzTimeLeft <= 10;
+      const pct = Math.max(0, Math.min(100, (this.blitzTimeLeft / 60) * 100));
+      const mult = 1 + Math.min(3, Math.floor(this.blitzStreak / 2));
+      const hotClass = this.blitzStreak >= 2 ? 'streak-hot' : '';
+      hud.innerHTML = `
+        <div class="hud-top-row endless-bar">
+          <span class="stat-chip ${urgent ? 'timer-urgent' : ''}" id="blitz-clock">${ICONS.timer} <strong>${this.blitzTimeLeft.toFixed(1)}s</strong></span>
+          <span class="stat-chip">SCORE <strong>${this.blitzScore}</strong></span>
+          <span class="stat-chip ${hotClass}">${ICONS.flame} <strong>${mult}×</strong></span>
+          <span class="stat-chip">CUTS <strong>${this.blitzCuts}</strong></span>
+        </div>
+        <div class="blitz-timer-wrap">
+          <div class="blitz-timer-fill ${urgent ? 'urgent' : ''}" id="blitz-bar" style="width:${pct}%"></div>
+        </div>
+        <div class="puzzle-meta">
+          <span class="puzzle-title">${p.title}</span>
+          ${this.renderRatioRuler(p.targets)}
+          ${tag}
+        </div>
+      `;
+    }
+  }
+
+  private updateBlitzClockDom() {
+    const clock = this.root.querySelector('#blitz-clock');
+    const bar = this.root.querySelector('#blitz-bar') as HTMLElement | null;
+    const urgent = this.blitzTimeLeft <= 10;
+    if (clock) {
+      clock.classList.toggle('timer-urgent', urgent);
+      const strong = clock.querySelector('strong');
+      if (strong) strong.textContent = `${Math.max(0, this.blitzTimeLeft).toFixed(1)}s`;
+    }
+    if (bar) {
+      bar.classList.toggle('urgent', urgent);
+      bar.style.width = `${Math.max(0, Math.min(100, (this.blitzTimeLeft / 60) * 100))}%`;
     }
   }
 
@@ -402,24 +553,32 @@ export class HalveApp {
     if (this.mode === 'daily' && this.dailyProgress.completed && !this.roundDone) {
       dock.innerHTML = `
         <button class="btn btn-primary" id="btn-open-summary">View Today's Results</button>
-        <button class="btn btn-secondary" id="btn-try-endless">Endless Mode ${ICONS.arrowRight}</button>
+        <button class="btn btn-secondary" id="btn-try-blitz">Blitz 60s ${ICONS.arrowRight}</button>
       `;
       dock.querySelector('#btn-open-summary')?.addEventListener('click', () => {
         this.openDailySummary(false);
       });
-      dock.querySelector('#btn-try-endless')?.addEventListener('click', () => {
-        this.switchMode('endless');
+      dock.querySelector('#btn-try-blitz')?.addEventListener('click', () => {
+        this.switchMode('blitz');
       });
       return;
     }
 
     if (!this.roundDone || !this.lastResult) {
-      const msg =
-        this.currentPuzzle.cutsRequired > 1 && this.cutsMade === 1
-          ? 'First cut locked — slice one more line to form 3 equal pieces'
-          : this.currentPuzzle.kind === 'cutout'
-            ? 'Drag straight across — the hatched cutout has zero area'
-            : 'Drag straight across the shape to slice';
+      let msg = 'Drag straight across the shape to slice';
+      if (this.mode === 'blitz' && !this.blitzStarted) {
+        msg = 'First slice starts the 60s clock — RAZOR +1.5s · PERFECT +3.5s';
+      } else if (this.currentPuzzle.cutsRequired > 1 && this.cutsMade === 1) {
+        msg = 'First cut locked — slice one more line for 3 equal pieces';
+      } else if (this.currentPuzzle.pin) {
+        msg = 'Drag anywhere to rotate the laser blade around the brass pin';
+      } else if (this.currentPuzzle.heavyCores && this.currentPuzzle.heavyCores.length > 0) {
+        msg = 'Gold core weighs 2× — balance the total weight 50 / 50';
+      } else if (this.currentPuzzle.holes.length > 0) {
+        msg = 'Drag straight across — the hatched cutout has zero area';
+      } else if (this.currentPuzzle.rotationSpeed) {
+        msg = 'Time your cut as the sculpture spins smoothly';
+      }
       dock.innerHTML = `
         <div class="hint-pill">
           <span class="hint-dot"></span>
@@ -430,6 +589,27 @@ export class HalveApp {
     }
 
     const r = this.lastResult;
+    const splitStr = r.actuals.map((v) => `${v.toFixed(1)}%`).join(' / ');
+    const meterPct = Math.max(8, Math.min(100, Math.round(100 - r.error * 8)));
+
+    if (this.mode === 'blitz') {
+      dock.innerHTML = `
+        <div class="result-bar">
+          <div class="grade-block">
+            <div class="grade-top">
+              <span class="grade-pill ${r.grade}">${this.gradeIcon(r.grade)} ${r.grade}</span>
+              <span class="grade-splits">${splitStr} · ±${r.error.toFixed(2)}%</span>
+            </div>
+            <div class="precision-meter">
+              <div class="precision-fill ${r.grade}" style="width:${meterPct}%"></div>
+            </div>
+          </div>
+          <span class="mechanic-tag">NEXT…</span>
+        </div>
+      `;
+      return;
+    }
+
     const isLastDaily =
       this.mode === 'daily' && this.dailyProgress.results.length >= this.dailyPuzzles.length;
     const ctaLabel =
@@ -438,9 +618,6 @@ export class HalveApp {
         : isLastDaily
           ? 'View Results'
           : 'Next Shape';
-
-    const splitStr = r.actuals.map((v) => `${v.toFixed(1)}%`).join(' / ');
-    const meterPct = Math.max(8, Math.min(100, Math.round(100 - r.error * 8)));
 
     dock.innerHTML = `
       <div class="result-bar">
@@ -473,10 +650,51 @@ export class HalveApp {
     }, 2200);
   }
 
+  /** Builds the active cut line (free drag, or magnetically pivoted through Anchor Pin). */
+  private computeActiveCutLine(start: Vec2, end: Vec2): CutLine {
+    if (this.currentPuzzle.pin) {
+      const worldPin =
+        Math.abs(this.shapeAngle) > 1e-6
+          ? rotateVec(this.currentPuzzle.pin, this.shapeAngle)
+          : this.currentPuzzle.pin;
+      const d = sub(end, worldPin);
+      const dir = normalize(dist(end, worldPin) > 0.02 ? d : { x: 1, y: 0 });
+      return {
+        a: add(worldPin, scale(dir, -1.25)),
+        b: add(worldPin, scale(dir, 1.25)),
+      };
+    }
+    return { a: start, b: end };
+  }
+
+  private checkCardinalTick(line: CutLine) {
+    const dx = line.b.x - line.a.x;
+    const dy = line.b.y - line.a.y;
+    if (Math.hypot(dx, dy) < 0.08) return;
+    let deg = ((Math.atan2(dy, dx) * 180) / Math.PI) % 180;
+    if (deg < 0) deg += 180;
+    const cardinals = [0, 45, 90, 135, 180];
+    let hitBucket: number | null = null;
+    for (const c of cardinals) {
+      if (Math.abs(deg - c) < 1.2) {
+        hitBucket = c === 180 ? 0 : c;
+        break;
+      }
+    }
+    if (hitBucket !== null && hitBucket !== this.lastCardinalBucket) {
+      sound.playAngleTick();
+      this.lastCardinalBucket = hitBucket;
+    } else if (hitBucket === null) {
+      this.lastCardinalBucket = null;
+    }
+  }
+
   private onPointerDown(e: PointerEvent) {
     if (this.roundDone) return;
     if (this.mode === 'daily' && this.dailyProgress.completed) return;
+    if (this.mode === 'blitz' && this.blitzOver) return;
     if (this.activeModal !== 'none') return;
+    if (this.themePopoverOpen) this.setThemePopover(false);
 
     this.dragging = true;
     this.activePointerId = e.pointerId;
@@ -484,12 +702,17 @@ export class HalveApp {
     const pt = this.renderer.clientToWorld(e.clientX, e.clientY);
     this.dragStart = pt;
     this.dragEnd = pt;
+    this.lastCardinalBucket = null;
     sound.playDragStart();
   }
 
   private onPointerMove(e: PointerEvent) {
     if (!this.dragging || e.pointerId !== this.activePointerId) return;
     this.dragEnd = this.renderer.clientToWorld(e.clientX, e.clientY);
+    if (this.dragStart && this.dragEnd) {
+      const line = this.computeActiveCutLine(this.dragStart, this.dragEnd);
+      this.checkCardinalTick(line);
+    }
   }
 
   private onPointerCancel(e: PointerEvent) {
@@ -509,11 +732,24 @@ export class HalveApp {
     this.dragStart = null;
     this.dragEnd = null;
 
-    if (!start || dist(start, end) < 0.16) return;
-    this.executeCut({ a: start, b: end });
+    if (!start) return;
+    if (!this.currentPuzzle.pin && dist(start, end) < 0.16) return;
+    if (this.currentPuzzle.pin && dist(end, this.currentPuzzle.pin) < 0.05) return;
+
+    const worldLine = this.computeActiveCutLine(start, end);
+    this.executeCut(worldLine);
   }
 
-  private executeCut(line: CutLine) {
+  private executeCut(worldLine: CutLine) {
+    // Transform world cut line into shape's local coordinate space (for spinning sculptures)
+    const line: CutLine =
+      Math.abs(this.shapeAngle) > 1e-6
+        ? {
+            a: rotateVec(worldLine.a, -this.shapeAngle),
+            b: rotateVec(worldLine.b, -this.shapeAngle),
+          }
+        : worldLine;
+
     const expectedPiecesAfterCut =
       this.currentPuzzle.cutsRequired === 1
         ? 2
@@ -561,9 +797,11 @@ export class HalveApp {
         nextPieces.push(p);
       }
       for (const seg of split.cutSegments) {
+        const wa = add(seg.a, piece.offset);
+        const wb = add(seg.b, piece.offset);
         cutSeamSegments.push({
-          a: add(seg.a, piece.offset),
-          b: add(seg.b, piece.offset),
+          a: Math.abs(this.shapeAngle) > 1e-6 ? rotateVec(wa, this.shapeAngle) : wa,
+          b: Math.abs(this.shapeAngle) > 1e-6 ? rotateVec(wb, this.shapeAngle) : wb,
         });
       }
     }
@@ -594,7 +832,10 @@ export class HalveApp {
       return;
     }
 
-    // Commit valid cut
+    // Valid cut committed!
+    if (this.mode === 'blitz' && !this.blitzStarted) {
+      this.blitzStarted = true;
+    }
     if (this.showGuideHint) {
       this.showGuideHint = false;
       markOnboarded();
@@ -603,7 +844,7 @@ export class HalveApp {
     this.pieces = nextPieces;
     this.cutsMade++;
     this.completedCuts.push(line);
-    this.freezeUntil = performance.now() + 42;
+    this.freezeUntil = performance.now() + 40;
     sound.playSlice();
 
     if (this.cutsMade < this.currentPuzzle.cutsRequired) {
@@ -613,14 +854,25 @@ export class HalveApp {
       return;
     }
 
-    // Compute exact parallel ideal cut reference for 1-cut rounds so player sees how close they were!
+    // Compute ideal cut guide (pivoted around pin OR parallel to player cut)
     if (this.currentPuzzle.cutsRequired === 1) {
-      this.idealCut = findParallelIdealCut(
-        this.currentPuzzle.outer,
-        this.currentPuzzle.holes,
-        line,
-        this.currentPuzzle.targets
-      );
+      if (this.currentPuzzle.pin) {
+        this.idealCut = findPivotedIdealCut(
+          this.currentPuzzle.outer,
+          this.currentPuzzle.holes,
+          this.currentPuzzle.pin,
+          this.currentPuzzle.targets,
+          this.currentPuzzle.heavyCores ?? []
+        );
+      } else {
+        this.idealCut = findParallelIdealCut(
+          this.currentPuzzle.outer,
+          this.currentPuzzle.holes,
+          line,
+          this.currentPuzzle.targets,
+          this.currentPuzzle.heavyCores ?? []
+        );
+      }
     }
 
     const result = evaluateCut(
@@ -628,7 +880,6 @@ export class HalveApp {
       this.pieces.map((p) => p.area)
     );
     if (result.error <= 0.25) {
-      // On virtually perfect cuts, hide ideal ghost line so the clean split shines
       this.idealCut = null;
     }
 
@@ -651,11 +902,48 @@ export class HalveApp {
       this.shakeAmount = 0.65;
     }
 
+    const stampColors: Record<GradeTier, string> = {
+      PERFECT: '#F59E0B',
+      RAZOR: '#10B981',
+      GREAT: '#EAB308',
+      GOOD: '#EA580C',
+      MISS: '#EF4444',
+    };
+
     if (this.mode === 'daily') {
       sound.playResult(result.grade, this.dailyIndex + 1);
+      this.renderer.spawnStamp(
+        result.grade,
+        `±${result.error.toFixed(2)}%`,
+        stampColors[result.grade],
+        isPerfect
+      );
       this.recordDailyRound(result);
-    } else {
+    } else if (this.mode === 'endless') {
       this.recordEndlessRound(result);
+      this.renderer.spawnStamp(
+        result.grade,
+        result.grade === 'MISS' ? '-1 HEART' : `+${result.score} · ±${result.error.toFixed(2)}%`,
+        stampColors[result.grade],
+        isPerfect
+      );
+    } else {
+      const bonusSec = this.recordBlitzRound(result);
+      const subTxt = bonusSec > 0 ? `+${bonusSec.toFixed(1)}s BONUS!` : `±${result.error.toFixed(2)}%`;
+      this.renderer.spawnStamp(
+        result.grade,
+        subTxt,
+        stampColors[result.grade],
+        isPerfect
+      );
+      // Snappy auto-advance in Blitz mode
+      this.clearBlitzAutoTimer();
+      this.blitzAutoTimer = window.setTimeout(() => {
+        if (this.mode === 'blitz' && !this.blitzOver) {
+          this.blitzRound++;
+          this.loadPuzzle(generateBlitzPuzzle(this.blitzRound, this.blitzSeed));
+        }
+      }, isPerfect ? 780 : 620);
     }
 
     this.renderHud();
@@ -701,6 +989,35 @@ export class HalveApp {
     }
   }
 
+  private recordBlitzRound(result: RoundResult): number {
+    this.blitzCuts++;
+    this.blitzErrors.push(result.error);
+    let bonusSec = 0;
+
+    if (result.grade === 'PERFECT') {
+      bonusSec = 3.5;
+      this.blitzStreak++;
+    } else if (result.grade === 'RAZOR') {
+      bonusSec = 1.5;
+      this.blitzStreak++;
+    } else if (result.grade === 'GREAT') {
+      this.blitzStreak++;
+    } else {
+      this.blitzStreak = 0;
+    }
+
+    this.blitzMaxStreak = Math.max(this.blitzMaxStreak, this.blitzStreak);
+    this.blitzTimeLeft = Math.min(60, this.blitzTimeLeft + bonusSec);
+
+    const mult = 1 + Math.min(3, Math.floor(this.blitzStreak / 2));
+    if (result.grade !== 'MISS') {
+      this.blitzScore += Math.round(result.score * mult);
+    }
+    sound.playResult(result.grade, Math.max(1, this.blitzStreak));
+    saveBestBlitz(this.blitzScore, this.blitzCuts);
+    return bonusSec;
+  }
+
   private advanceRound() {
     if (this.mode === 'daily') {
       if (this.dailyProgress.completed) {
@@ -712,11 +1029,13 @@ export class HalveApp {
       return;
     }
 
-    if (this.endlessGameOver) {
-      this.openEndlessOver();
-    } else {
-      this.endlessLevel++;
-      this.loadPuzzle(generateEndlessPuzzle(this.endlessLevel, this.endlessSeed));
+    if (this.mode === 'endless') {
+      if (this.endlessGameOver) {
+        this.openEndlessOver();
+      } else {
+        this.endlessLevel++;
+        this.loadPuzzle(generateEndlessPuzzle(this.endlessLevel, this.endlessSeed));
+      }
     }
   }
 
@@ -738,9 +1057,7 @@ export class HalveApp {
         this.dailyProgress.percentile = stats.percentile ?? undefined;
         this.dailyProgress.totalPlayers = stats.total_players;
         saveDailyProgress(this.dailyProgress);
-        if (this.activeModal === 'dailySummary') {
-          this.renderDailySummaryModal();
-        }
+        if (this.activeModal === 'dailySummary') this.renderDailySummaryModal();
       }
     } else {
       const stats = await fetchDailyStats(this.dayKey, this.dailyProgress.avgError);
@@ -748,9 +1065,7 @@ export class HalveApp {
         this.dailyProgress.percentile = stats.percentile ?? undefined;
         this.dailyProgress.totalPlayers = stats.total_players;
         saveDailyProgress(this.dailyProgress);
-        if (this.activeModal === 'dailySummary') {
-          this.renderDailySummaryModal();
-        }
+        if (this.activeModal === 'dailySummary') this.renderDailySummaryModal();
       }
     }
   }
@@ -815,23 +1130,29 @@ export class HalveApp {
       <div class="round-breakdown">${rows}</div>
 
       <div class="modal-actions">
-        <button class="btn btn-primary" id="btn-share-card">${ICONS.copy}<span>Copy Share Card</span></button>
-        <button class="btn btn-secondary" id="btn-go-endless"><span>Play Endless Mode</span>${ICONS.arrowRight}</button>
+        <div class="share-row">
+          <button class="btn btn-primary" id="btn-share-card">${ICONS.copy}<span>Copy Text</span></button>
+          <button class="btn btn-secondary" id="btn-save-poster">${ICONS.download}<span>Save PNG</span></button>
+        </div>
+        <button class="btn btn-secondary" id="btn-go-blitz"><span>Try Blitz 60s Mode</span>${ICONS.arrowRight}</button>
       </div>
       <div class="countdown-line" id="daily-countdown"></div>
     `;
 
     card.querySelector('#btn-close-modal')?.addEventListener('click', () => this.closeModal());
-    card.querySelector('#btn-go-endless')?.addEventListener('click', () => this.switchMode('endless'));
+    card.querySelector('#btn-go-blitz')?.addEventListener('click', () => this.switchMode('blitz'));
+    card.querySelector('#btn-save-poster')?.addEventListener('click', () => {
+      downloadSharePoster(this.dailyProgress, this.theme);
+      this.showToast('Saved high-res PNG share poster');
+    });
     card.querySelector('#btn-share-card')?.addEventListener('click', async () => {
-      const shareUrl = window.location.origin;
-      const text = buildShareText(this.dailyProgress, shareUrl);
+      const text = buildShareText(this.dailyProgress, window.location.origin);
       const btn = card.querySelector('#btn-share-card') as HTMLButtonElement;
       try {
         await navigator.clipboard.writeText(text);
-        btn.innerHTML = `${ICONS.check}<span>Copied! Ready to paste</span>`;
+        btn.innerHTML = `${ICONS.check}<span>Copied!</span>`;
         setTimeout(() => {
-          btn.innerHTML = `${ICONS.copy}<span>Copy Share Card</span>`;
+          btn.innerHTML = `${ICONS.copy}<span>Copy Text</span>`;
         }, 2200);
       } catch {
         window.prompt('Copy your HALVE result:', text);
@@ -854,6 +1175,61 @@ export class HalveApp {
     };
     update();
     this.countdownTimer = window.setInterval(update, 1000);
+  }
+
+  private openBlitzOver() {
+    this.activeModal = 'blitzOver';
+    const avgErr =
+      this.blitzErrors.length > 0
+        ? this.blitzErrors.reduce((s, e) => s + e, 0) / this.blitzErrors.length
+        : 0;
+    const best = loadBestBlitz();
+    const card = this.root.querySelector('#modal-card') as HTMLElement;
+
+    card.innerHTML = `
+      <div class="modal-header">
+        <div>
+          <div class="modal-kicker">BLITZ 60S COMPLETE</div>
+          <h2 class="modal-title">${this.blitzScore.toLocaleString()} pts</h2>
+        </div>
+        <button class="icon-btn" id="btn-close-modal" aria-label="Close">${ICONS.close}</button>
+      </div>
+
+      <div class="rank-hero">
+        <div class="rank-letter">${this.blitzCuts}</div>
+        <div class="rank-metrics">
+          <div>
+            <div class="metric-val">${ICONS.flame}${this.blitzMaxStreak}</div>
+            <div class="metric-lbl">Best Combo</div>
+          </div>
+          <div>
+            <div class="metric-val">${avgErr.toFixed(2)}%</div>
+            <div class="metric-lbl">Avg Error</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="percentile-banner">
+        <span class="percentile-left">${ICONS.trophy}<span>Personal Best</span></span>
+        <strong>${Math.max(best.score, this.blitzScore).toLocaleString()} pts · ${Math.max(best.cuts, this.blitzCuts)} cuts</strong>
+      </div>
+
+      <div class="modal-actions">
+        <button class="btn btn-primary" id="btn-blitz-again">Play Blitz Again</button>
+        <button class="btn btn-secondary" id="btn-blitz-endless"><span>Switch to Endless</span>${ICONS.arrowRight}</button>
+      </div>
+    `;
+
+    card.querySelector('#btn-close-modal')?.addEventListener('click', () => this.closeModal());
+    card.querySelector('#btn-blitz-again')?.addEventListener('click', () => {
+      this.closeModal();
+      this.startBlitzRun();
+    });
+    card.querySelector('#btn-blitz-endless')?.addEventListener('click', () => {
+      this.switchMode('endless');
+    });
+
+    this.openModalElement();
   }
 
   private openEndlessOver() {
@@ -1025,8 +1401,35 @@ export class HalveApp {
       const dt = Math.min(0.05, Math.max(0.001, (now - this.lastFrameTime) / 1000));
       this.lastFrameTime = now;
 
+      // Blitz countdown ticker
+      if (
+        this.mode === 'blitz' &&
+        this.blitzStarted &&
+        !this.blitzOver &&
+        this.activeModal === 'none'
+      ) {
+        this.blitzTimeLeft -= dt;
+        const whole = Math.ceil(this.blitzTimeLeft);
+        if (whole <= 5 && whole > 0 && whole !== this.blitzLastWholeSec) {
+          this.blitzLastWholeSec = whole;
+          sound.playBlitzTick(whole <= 3);
+        }
+        if (this.blitzTimeLeft <= 0) {
+          this.blitzTimeLeft = 0;
+          this.blitzOver = true;
+          this.clearBlitzAutoTimer();
+          this.updateBlitzClockDom();
+          this.openBlitzOver();
+        } else {
+          this.updateBlitzClockDom();
+        }
+      }
+
       if (now >= this.freezeUntil) {
         this.renderer.update(dt, this.pieces);
+        if (this.currentPuzzle.rotationSpeed && !this.roundDone) {
+          this.shapeAngle += this.currentPuzzle.rotationSpeed * dt;
+        }
         if (this.entranceProgress < 1) {
           this.entranceProgress = Math.min(1, this.entranceProgress + dt * 3.1);
         }
@@ -1038,17 +1441,22 @@ export class HalveApp {
         }
       }
 
+      const activeDragLine =
+        this.dragging && this.dragStart && this.dragEnd
+          ? this.computeActiveCutLine(this.dragStart, this.dragEnd)
+          : null;
+
       this.renderer.draw({
         pieces: this.pieces,
         totalArea: this.totalArea,
         colorSlot: this.currentPuzzle.colorSlot,
         theme: this.theme,
-        dragLine:
-          this.dragging && this.dragStart && this.dragEnd
-            ? { a: this.dragStart, b: this.dragEnd }
-            : null,
+        dragLine: activeDragLine,
         completedCuts: this.completedCuts,
         idealCut: this.idealCut,
+        pin: this.currentPuzzle.pin ?? null,
+        shapeAngle: this.shapeAngle,
+        isSpinning: Boolean(this.currentPuzzle.rotationSpeed && !this.roundDone),
         showPercentages: this.showPercentages,
         revealProgress: this.revealProgress,
         entranceProgress: this.entranceProgress,
@@ -1064,6 +1472,7 @@ export class HalveApp {
   }
 
   public destroy() {
+    this.clearBlitzAutoTimer();
     window.cancelAnimationFrame(this.rafId);
   }
 }

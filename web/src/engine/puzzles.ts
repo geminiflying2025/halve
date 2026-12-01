@@ -1,5 +1,11 @@
 import type { Polygon, PuzzleDef, Vec2 } from '../game/types.ts';
-import { ensurePositiveOrientation, getBounds, polygonCentroid } from './geometry.ts';
+import {
+  ensurePositiveOrientation,
+  findVisualCenter,
+  getBounds,
+  pointInPolygon,
+  polygonCentroid,
+} from './geometry.ts';
 import { createRng, hashString } from './prng.ts';
 
 function rotatePolygon(poly: Polygon, angle: number): Polygon {
@@ -14,10 +20,12 @@ function rotatePolygon(poly: Polygon, angle: number): Polygon {
 function normalizeAndCenter(
   outer: Polygon,
   holes: Polygon[] = [],
+  heavyCores: Polygon[] = [],
   targetRadius = 0.78
-): { outer: Polygon; holes: Polygon[] } {
+): { outer: Polygon; holes: Polygon[]; heavyCores: Polygon[]; transformPt: (p: Vec2) => Vec2 } {
   const cleanOuter = ensurePositiveOrientation(outer);
   const cleanHoles = holes.map((h) => ensurePositiveOrientation(h));
+  const cleanCores = heavyCores.map((c) => ensurePositiveOrientation(c));
   const b = getBounds(cleanOuter);
   const cx = (b.minX + b.maxX) / 2;
   const cy = (b.minY + b.maxY) / 2;
@@ -26,30 +34,31 @@ function normalizeAndCenter(
   const maxHalf = Math.max(halfW, halfH, 1e-4);
   const scaleFactor = targetRadius / maxHalf;
 
-  const xform = (poly: Polygon) =>
-    poly.map((p) => ({
-      x: (p.x - cx) * scaleFactor,
-      y: (p.y - cy) * scaleFactor,
-    }));
+  const baseXform = (p: Vec2): Vec2 => ({
+    x: (p.x - cx) * scaleFactor,
+    y: (p.y - cy) * scaleFactor,
+  });
 
-  // Also gently nudge toward true centroid for visual balance
-  const centeredOuter = xform(cleanOuter);
-  const centeredHoles = cleanHoles.map(xform);
+  const centeredOuter = cleanOuter.map(baseXform);
   const cen = polygonCentroid(centeredOuter);
   const shiftX = -cen.x * 0.25;
   const shiftY = -cen.y * 0.25;
-  const shift = (poly: Polygon) =>
-    poly.map((p) => ({ x: p.x + shiftX, y: p.y + shiftY }));
+
+  const transformPt = (p: Vec2): Vec2 => {
+    const q = baseXform(p);
+    return { x: q.x + shiftX, y: q.y + shiftY };
+  };
 
   return {
-    outer: shift(centeredOuter),
-    holes: centeredHoles.map(shift),
+    outer: cleanOuter.map(transformPt),
+    holes: cleanHoles.map((h) => h.map(transformPt)),
+    heavyCores: cleanCores.map((c) => c.map(transformPt)),
+    transformPt,
   };
 }
 
-/** Smooth organic asymmetric convex polygon (5-7 vertices, visually deceptive). */
 function genConvexShape(rng: () => number): Polygon {
-  const vertices = 5 + Math.floor(rng() * 3); // 5..7
+  const vertices = 5 + Math.floor(rng() * 3);
   const angles: number[] = [];
   for (let i = 0; i < vertices; i++) {
     const base = (i / vertices) * Math.PI * 2;
@@ -61,15 +70,10 @@ function genConvexShape(rng: () => number): Polygon {
   const stretchX = 0.85 + rng() * 0.45;
   const stretchY = 0.85 + rng() * 0.45;
   const pts: Vec2[] = angles.map((a, idx) => {
-    // Give one side slightly wider weight to create optical illusion
     const r = 0.65 + rng() * 0.35 + (idx === 0 ? 0.14 : 0);
-    return {
-      x: Math.cos(a) * r * stretchX,
-      y: Math.sin(a) * r * stretchY,
-    };
+    return { x: Math.cos(a) * r * stretchX, y: Math.sin(a) * r * stretchY };
   });
 
-  // Compute convex hull (Graham/Andrew monotone chain) so guaranteed convex
   const sorted = [...pts].sort((a, b) => (a.x === b.x ? a.y - b.y : a.x - b.x));
   const cross2 = (o: Vec2, a: Vec2, b: Vec2) =>
     (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
@@ -91,18 +95,14 @@ function genConvexShape(rng: () => number): Polygon {
   }
   lower.pop();
   upper.pop();
-  const hull = lower.concat(upper);
-  const rot = rng() * Math.PI * 2;
-  return rotatePolygon(hull, rot);
+  return rotatePolygon(lower.concat(upper), rng() * Math.PI * 2);
 }
 
-/** Curated architectural concave silhouettes (L, T, Stair, Arrow, Wedge, Keystone) with parametric variety. */
 function genConcaveShape(rng: () => number): Polygon {
   const family = Math.floor(rng() * 6);
   let poly: Polygon;
 
   if (family === 0) {
-    // Asymmetric L-block
     const w = 1.2 + rng() * 0.4;
     const h = 1.2 + rng() * 0.4;
     const tx = 0.42 + rng() * 0.24;
@@ -116,7 +116,6 @@ function genConcaveShape(rng: () => number): Polygon {
       { x: 0, y: h },
     ];
   } else if (family === 1) {
-    // Bauhaus T-block
     const topW = 1.3 + rng() * 0.35;
     const stemW = 0.42 + rng() * 0.22;
     const topH = 0.42 + rng() * 0.2;
@@ -134,7 +133,6 @@ function genConcaveShape(rng: () => number): Polygon {
       { x: 0, y: topH },
     ];
   } else if (family === 2) {
-    // Stepped Ziggurat / Staircase
     const s1 = 0.45 + rng() * 0.2;
     const s2 = 0.45 + rng() * 0.2;
     const s3 = 0.45 + rng() * 0.2;
@@ -152,7 +150,6 @@ function genConcaveShape(rng: () => number): Polygon {
       { x: 0, y: h1 + h2 + h3 },
     ];
   } else if (family === 3) {
-    // Architectural Arrow / Chevron
     const shaftW = 0.44 + rng() * 0.18;
     const shaftL = 0.65 + rng() * 0.35;
     const headW = 1.2 + rng() * 0.35;
@@ -169,7 +166,6 @@ function genConcaveShape(rng: () => number): Polygon {
       { x: 0, y: halfS },
     ];
   } else if (family === 4) {
-    // Notched Pac-Prism / Wedge
     const sides = 7 + Math.floor(rng() * 3);
     const notchIdx = Math.floor(rng() * sides);
     const notchDepth = 0.36 + rng() * 0.16;
@@ -180,7 +176,6 @@ function genConcaveShape(rng: () => number): Polygon {
       poly.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
     }
   } else {
-    // Offset Hammer / Boot
     const baseW = 1.2 + rng() * 0.3;
     const baseH = 0.42 + rng() * 0.18;
     const neckW = 0.44 + rng() * 0.16;
@@ -203,16 +198,14 @@ function genConcaveShape(rng: () => number): Polygon {
   return rotatePolygon(poly, rot);
 }
 
-/** Outer silhouette with an off-center geometric cutout (hole) to trick visual intuition. */
-function genCutoutShape(rng: () => number): { outer: Polygon; holes: Polygon[] } {
+function genInnerBoxShape(rng: () => number): { outer: Polygon; inner: Polygon } {
   const outerType = Math.floor(rng() * 3);
   let outer: Polygon;
 
   if (outerType === 0) {
-    // Chamfered architectural slab
-    const w = 1.25 + rng() * 0.35;
-    const h = 1.05 + rng() * 0.35;
-    const c = 0.2 + rng() * 0.18;
+    const w = 1.3 + rng() * 0.3;
+    const h = 1.1 + rng() * 0.3;
+    const c = 0.2 + rng() * 0.16;
     outer = [
       { x: -w / 2 + c, y: -h / 2 },
       { x: w / 2, y: -h / 2 },
@@ -222,20 +215,18 @@ function genCutoutShape(rng: () => number): { outer: Polygon; holes: Polygon[] }
       { x: -w / 2, y: -h / 2 + c },
     ];
   } else if (outerType === 1) {
-    // Regular-ish octagon / hexagon
     const n = rng() > 0.5 ? 6 : 8;
-    const sx = 0.9 + rng() * 0.3;
-    const sy = 0.85 + rng() * 0.3;
+    const sx = 0.95 + rng() * 0.25;
+    const sy = 0.9 + rng() * 0.25;
     outer = [];
     for (let i = 0; i < n; i++) {
       const a = (i / n) * Math.PI * 2 + Math.PI / n;
       outer.push({ x: Math.cos(a) * sx, y: Math.sin(a) * sy });
     }
   } else {
-    // Trapezoid monument
-    const topW = 0.85 + rng() * 0.35;
-    const botW = 1.35 + rng() * 0.3;
-    const h = 1.15 + rng() * 0.25;
+    const topW = 0.9 + rng() * 0.3;
+    const botW = 1.4 + rng() * 0.25;
+    const h = 1.18 + rng() * 0.22;
     outer = [
       { x: -botW / 2, y: -h / 2 },
       { x: botW / 2, y: -h / 2 },
@@ -244,33 +235,50 @@ function genCutoutShape(rng: () => number): { outer: Polygon; holes: Polygon[] }
     ];
   }
 
-  // Place a distinct off-center inner cutout strictly inside outer
-  const holeSides = rng() > 0.45 ? 4 : 6;
-  const holeR = 0.24 + rng() * 0.1;
+  const innerSides = rng() > 0.45 ? 4 : 6;
+  const innerR = 0.26 + rng() * 0.08;
   const offsetAngle = rng() * Math.PI * 2;
-  const offsetDist = 0.14 + rng() * 0.12;
+  const offsetDist = 0.16 + rng() * 0.1;
   const hx = Math.cos(offsetAngle) * offsetDist;
   const hy = Math.sin(offsetAngle) * offsetDist;
-  const holeRot = rng() * Math.PI;
-  const hole: Polygon = [];
-  for (let i = 0; i < holeSides; i++) {
-    const a = (i / holeSides) * Math.PI * 2 + holeRot;
-    hole.push({ x: hx + Math.cos(a) * holeR, y: hy + Math.sin(a) * holeR });
+  const innerRot = rng() * Math.PI;
+  const inner: Polygon = [];
+  for (let i = 0; i < innerSides; i++) {
+    const a = (i / innerSides) * Math.PI * 2 + innerRot;
+    inner.push({ x: hx + Math.cos(a) * innerR, y: hy + Math.sin(a) * innerR });
   }
 
   const rot = rng() * Math.PI * 2;
   return {
     outer: rotatePolygon(outer, rot),
-    holes: [rotatePolygon(hole, rot)],
+    inner: rotatePolygon(inner, rot),
   };
 }
 
-/** Bold wide shape ideal for a 2-cut, 3-equal-thirds finale. */
+/** Places a pivot pin off-center strictly inside a clean convex/concave shape. */
+function genPinShape(rng: () => number): { outer: Polygon; pin: Vec2 } {
+  const raw = rng() > 0.35 ? genConvexShape(rng) : genConcaveShape(rng);
+  const norm = normalizeAndCenter(raw, [], [], 0.78);
+  const center = findVisualCenter(norm.outer);
+
+  // Offset pin meaningfully from center while staying comfortably inside
+  let pin = center;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const ang = rng() * Math.PI * 2;
+    const d = 0.18 + rng() * 0.16;
+    const candidate = { x: center.x + Math.cos(ang) * d, y: center.y + Math.sin(ang) * d };
+    if (pointInPolygon(candidate, norm.outer)) {
+      pin = candidate;
+      break;
+    }
+  }
+  return { outer: norm.outer, pin };
+}
+
 function genTripleShape(rng: () => number): Polygon {
   const variant = Math.floor(rng() * 3);
   let poly: Polygon;
   if (variant === 0) {
-    // Tapered architectural trapezoid
     const topW = 0.9 + rng() * 0.45;
     const botW = 1.55 + rng() * 0.3;
     const h = 0.95 + rng() * 0.28;
@@ -281,7 +289,6 @@ function genTripleShape(rng: () => number): Polygon {
       { x: -topW / 2, y: h / 2 },
     ];
   } else if (variant === 1) {
-    // Elongated asymmetric hexagon
     const w = 1.5 + rng() * 0.25;
     const h = 0.9 + rng() * 0.28;
     poly = [
@@ -293,7 +300,6 @@ function genTripleShape(rng: () => number): Polygon {
       { x: -w * 0.35, y: h * 0.42 },
     ];
   } else {
-    // Wide asymmetric diamond-slab
     const w = 1.5 + rng() * 0.25;
     const h = 1.0 + rng() * 0.25;
     poly = [
@@ -304,32 +310,36 @@ function genTripleShape(rng: () => number): Polygon {
       { x: -w * 0.28, y: h * 0.46 },
     ];
   }
-  const rot = (rng() - 0.5) * 0.85;
-  return rotatePolygon(poly, rot);
+  return rotatePolygon(poly, (rng() - 0.5) * 0.85);
 }
 
-/** Generates the deterministic Daily 5-Round Challenge for any UTC dayKey. */
+/** Deterministic Daily 5-Round Challenge (rotating special mechanics across days!). */
 export function generateDailyPuzzles(dayKey: string): PuzzleDef[] {
-  const rng = createRng(hashString(`HALVE_DAILY_V1_${dayKey}`));
+  const rng = createRng(hashString(`HALVE_DAILY_V2_${dayKey}`));
 
   // Round 1: Warmup asymmetric convex 50/50
-  const r1 = normalizeAndCenter(genConvexShape(rng), [], 0.76);
+  const r1 = normalizeAndCenter(genConvexShape(rng), [], [], 0.76);
 
-  // Round 2: Architectural concave 50/50
-  const r2 = normalizeAndCenter(genConcaveShape(rng), [], 0.78);
+  // Round 2: Architectural concave 50/50 OR Anchor Pin pivot
+  const usePinR2 = rng() > 0.45;
+  const r2Pin = usePinR2 ? genPinShape(rng) : null;
+  const r2Concave = !usePinR2 ? normalizeAndCenter(genConcaveShape(rng), [], [], 0.78) : null;
 
   // Round 3: Ratio twist (33/67 or 25/75)
   const useThirds = rng() > 0.45;
   const r3Targets = useThirds ? [33.3, 66.7] : [25, 75];
   const r3Shape = rng() > 0.5 ? genConvexShape(rng) : genConcaveShape(rng);
-  const r3 = normalizeAndCenter(r3Shape, [], 0.77);
+  const r3 = normalizeAndCenter(r3Shape, [], [], 0.77);
 
-  // Round 4: Off-center cutout (hole) 50/50
-  const rawCutout = genCutoutShape(rng);
-  const r4 = normalizeAndCenter(rawCutout.outer, rawCutout.holes, 0.78);
+  // Round 4: Alternate between Hollow Core (0x void) and Heavy Core (2x mass)
+  const useHeavyR4 = rng() > 0.45;
+  const rawInner = genInnerBoxShape(rng);
+  const r4 = useHeavyR4
+    ? normalizeAndCenter(rawInner.outer, [], [rawInner.inner], 0.78)
+    : normalizeAndCenter(rawInner.outer, [rawInner.inner], [], 0.78);
 
   // Round 5: Two-cut 3-way equal split (33.3 / 33.3 / 33.3)
-  const r5 = normalizeAndCenter(genTripleShape(rng), [], 0.8);
+  const r5 = normalizeAndCenter(genTripleShape(rng), [], [], 0.8);
 
   return [
     {
@@ -340,20 +350,33 @@ export function generateDailyPuzzles(dayKey: string): PuzzleDef[] {
       targets: [50, 50],
       cutsRequired: 1,
       outer: r1.outer,
-      holes: r1.holes,
+      holes: [],
       colorSlot: 0,
     },
-    {
-      id: `${dayKey}_2`,
-      title: 'Optical Trick',
-      subtitle: '1 cut · 50% / 50%',
-      kind: 'concave',
-      targets: [50, 50],
-      cutsRequired: 1,
-      outer: r2.outer,
-      holes: r2.holes,
-      colorSlot: 1,
-    },
+    usePinR2 && r2Pin
+      ? {
+          id: `${dayKey}_2`,
+          title: 'Anchor Pivot',
+          subtitle: '1 pivoted cut through the pin · 50% / 50%',
+          kind: 'pin',
+          targets: [50, 50],
+          cutsRequired: 1,
+          outer: r2Pin.outer,
+          holes: [],
+          pin: r2Pin.pin,
+          colorSlot: 1,
+        }
+      : {
+          id: `${dayKey}_2`,
+          title: 'Optical Trick',
+          subtitle: '1 cut · 50% / 50%',
+          kind: 'concave',
+          targets: [50, 50],
+          cutsRequired: 1,
+          outer: r2Concave!.outer,
+          holes: [],
+          colorSlot: 1,
+        },
     {
       id: `${dayKey}_3`,
       title: useThirds ? 'One Third' : 'Quarter Slice',
@@ -362,20 +385,33 @@ export function generateDailyPuzzles(dayKey: string): PuzzleDef[] {
       targets: r3Targets,
       cutsRequired: 1,
       outer: r3.outer,
-      holes: r3.holes,
+      holes: [],
       colorSlot: 2,
     },
-    {
-      id: `${dayKey}_4`,
-      title: 'Hollow Core',
-      subtitle: '1 cut · ignore the void · 50% / 50%',
-      kind: 'cutout',
-      targets: [50, 50],
-      cutsRequired: 1,
-      outer: r4.outer,
-      holes: r4.holes,
-      colorSlot: 3,
-    },
+    useHeavyR4
+      ? {
+          id: `${dayKey}_4`,
+          title: 'Heavy Core 2×',
+          subtitle: 'Inner gold core counts double weight · 50% / 50%',
+          kind: 'heavy',
+          targets: [50, 50],
+          cutsRequired: 1,
+          outer: r4.outer,
+          holes: [],
+          heavyCores: r4.heavyCores,
+          colorSlot: 3,
+        }
+      : {
+          id: `${dayKey}_4`,
+          title: 'Hollow Core',
+          subtitle: 'Ignore the void · 50% / 50%',
+          kind: 'cutout',
+          targets: [50, 50],
+          cutsRequired: 1,
+          outer: r4.outer,
+          holes: r4.holes,
+          colorSlot: 3,
+        },
     {
       id: `${dayKey}_5`,
       title: 'Triple Split',
@@ -384,21 +420,19 @@ export function generateDailyPuzzles(dayKey: string): PuzzleDef[] {
       targets: [33.33, 33.33, 33.34],
       cutsRequired: 2,
       outer: r5.outer,
-      holes: r5.holes,
+      holes: [],
       colorSlot: 4,
     },
   ];
 }
 
-/** Generates progressive Endless Mode puzzles with escalating variety. */
+/** Progressive Endless Mode puzzles showcasing every mechanic including Anchor Pin, 2x Core & Spin! */
 export function generateEndlessPuzzle(level: number, sessionSeed: number): PuzzleDef {
-  const rng = createRng(hashString(`HALVE_ENDLESS_${sessionSeed}_${level}`));
+  const rng = createRng(hashString(`HALVE_ENDLESS_V2_${sessionSeed}_${level}`));
   const colorSlot = (level - 1) % 5;
 
-  // Progressive difficulty curve
-  const roll = rng();
-  if (level <= 2) {
-    const geom = normalizeAndCenter(genConvexShape(rng), [], 0.76);
+  if (level === 1) {
+    const geom = normalizeAndCenter(genConvexShape(rng), [], [], 0.76);
     return {
       id: `endless_${level}`,
       title: 'Exact Half',
@@ -407,13 +441,14 @@ export function generateEndlessPuzzle(level: number, sessionSeed: number): Puzzl
       targets: [50, 50],
       cutsRequired: 1,
       outer: geom.outer,
-      holes: geom.holes,
+      holes: [],
       colorSlot,
     };
   }
 
-  if (level % 5 === 0) {
-    const geom = normalizeAndCenter(genTripleShape(rng), [], 0.8);
+  // Showcase Anchor Pin early on Level 3, Heavy Core on Level 4, Triple Split every 6th
+  if (level % 6 === 0) {
+    const geom = normalizeAndCenter(genTripleShape(rng), [], [], 0.8);
     return {
       id: `endless_${level}`,
       title: 'Triple Split',
@@ -422,13 +457,67 @@ export function generateEndlessPuzzle(level: number, sessionSeed: number): Puzzl
       targets: [33.33, 33.33, 33.34],
       cutsRequired: 2,
       outer: geom.outer,
-      holes: geom.holes,
+      holes: [],
       colorSlot,
     };
   }
 
-  if (roll < 0.34) {
-    const geom = normalizeAndCenter(genConcaveShape(rng), [], 0.78);
+  // Kinetic Spin levels start appearing at Level 5+
+  if (level >= 5 && level % 4 === 1) {
+    const raw = rng() > 0.5 ? genConvexShape(rng) : genConcaveShape(rng);
+    const geom = normalizeAndCenter(raw, [], [], 0.75);
+    const dirSign = rng() > 0.5 ? 1 : -1;
+    const speed = dirSign * Math.min(0.36, 0.16 + level * 0.014);
+    return {
+      id: `endless_${level}`,
+      title: 'Kinetic Spin',
+      subtitle: 'Moving target · 50% / 50%',
+      kind: 'spin',
+      targets: [50, 50],
+      cutsRequired: 1,
+      outer: geom.outer,
+      holes: [],
+      rotationSpeed: speed,
+      colorSlot,
+    };
+  }
+
+  const roll = rng();
+  if (level === 3 || roll < 0.22) {
+    const pinGeom = genPinShape(rng);
+    return {
+      id: `endless_${level}`,
+      title: 'Anchor Pivot',
+      subtitle: 'Rotate through the pin · 50% / 50%',
+      kind: 'pin',
+      targets: [50, 50],
+      cutsRequired: 1,
+      outer: pinGeom.outer,
+      holes: [],
+      pin: pinGeom.pin,
+      colorSlot,
+    };
+  }
+
+  if (level === 4 || roll < 0.44) {
+    const raw = genInnerBoxShape(rng);
+    const geom = normalizeAndCenter(raw.outer, [], [raw.inner], 0.78);
+    return {
+      id: `endless_${level}`,
+      title: 'Heavy Core 2×',
+      subtitle: 'Gold core counts double weight · 50% / 50%',
+      kind: 'heavy',
+      targets: [50, 50],
+      cutsRequired: 1,
+      outer: geom.outer,
+      holes: [],
+      heavyCores: geom.heavyCores,
+      colorSlot,
+    };
+  }
+
+  if (roll < 0.64) {
+    const geom = normalizeAndCenter(genConcaveShape(rng), [], [], 0.78);
     return {
       id: `endless_${level}`,
       title: 'Concave Balance',
@@ -437,18 +526,18 @@ export function generateEndlessPuzzle(level: number, sessionSeed: number): Puzzl
       targets: [50, 50],
       cutsRequired: 1,
       outer: geom.outer,
-      holes: geom.holes,
+      holes: [],
       colorSlot,
     };
   }
 
-  if (roll < 0.66) {
-    const raw = genCutoutShape(rng);
-    const geom = normalizeAndCenter(raw.outer, raw.holes, 0.78);
+  if (roll < 0.82) {
+    const raw = genInnerBoxShape(rng);
+    const geom = normalizeAndCenter(raw.outer, [raw.inner], [], 0.78);
     return {
       id: `endless_${level}`,
       title: 'Hollow Core',
-      subtitle: '1 cut · 50% / 50%',
+      subtitle: 'Ignore the void · 50% / 50%',
       kind: 'cutout',
       targets: [50, 50],
       cutsRequired: 1,
@@ -465,7 +554,7 @@ export function generateEndlessPuzzle(level: number, sessionSeed: number): Puzzl
   ];
   const choice = ratioChoices[Math.floor(rng() * ratioChoices.length)];
   const rawShape = rng() > 0.5 ? genConvexShape(rng) : genConcaveShape(rng);
-  const geom = normalizeAndCenter(rawShape, [], 0.77);
+  const geom = normalizeAndCenter(rawShape, [], [], 0.77);
 
   return {
     id: `endless_${level}`,
@@ -473,6 +562,86 @@ export function generateEndlessPuzzle(level: number, sessionSeed: number): Puzzl
     subtitle: choice.subtitle,
     kind: 'ratio',
     targets: choice.targets,
+    cutsRequired: 1,
+    outer: geom.outer,
+    holes: [],
+    colorSlot,
+  };
+}
+
+/** Fast, snappy 1-cut puzzles tailored for 60s Blitz Time Attack. */
+export function generateBlitzPuzzle(round: number, sessionSeed: number): PuzzleDef {
+  const rng = createRng(hashString(`HALVE_BLITZ_${sessionSeed}_${round}`));
+  const colorSlot = (round - 1) % 5;
+  const roll = rng();
+
+  if (round <= 2 || roll < 0.3) {
+    const geom = normalizeAndCenter(genConvexShape(rng), [], [], 0.77);
+    return {
+      id: `blitz_${round}`,
+      title: 'Quick Half',
+      subtitle: '50% / 50%',
+      kind: 'convex',
+      targets: [50, 50],
+      cutsRequired: 1,
+      outer: geom.outer,
+      holes: [],
+      colorSlot,
+    };
+  }
+  if (roll < 0.52) {
+    const geom = normalizeAndCenter(genConcaveShape(rng), [], [], 0.78);
+    return {
+      id: `blitz_${round}`,
+      title: 'Concave Blitz',
+      subtitle: '50% / 50%',
+      kind: 'concave',
+      targets: [50, 50],
+      cutsRequired: 1,
+      outer: geom.outer,
+      holes: [],
+      colorSlot,
+    };
+  }
+  if (roll < 0.72) {
+    const pinGeom = genPinShape(rng);
+    return {
+      id: `blitz_${round}`,
+      title: 'Anchor Pivot',
+      subtitle: 'Pivot · 50% / 50%',
+      kind: 'pin',
+      targets: [50, 50],
+      cutsRequired: 1,
+      outer: pinGeom.outer,
+      holes: [],
+      pin: pinGeom.pin,
+      colorSlot,
+    };
+  }
+  if (roll < 0.88) {
+    const raw = genInnerBoxShape(rng);
+    const geom = normalizeAndCenter(raw.outer, [], [raw.inner], 0.78);
+    return {
+      id: `blitz_${round}`,
+      title: 'Heavy Core 2×',
+      subtitle: '2× Core · 50% / 50%',
+      kind: 'heavy',
+      targets: [50, 50],
+      cutsRequired: 1,
+      outer: geom.outer,
+      holes: [],
+      heavyCores: geom.heavyCores,
+      colorSlot,
+    };
+  }
+  const raw = genInnerBoxShape(rng);
+  const geom = normalizeAndCenter(raw.outer, [raw.inner], [], 0.78);
+  return {
+    id: `blitz_${round}`,
+    title: 'Hollow Core',
+    subtitle: 'Void · 50% / 50%',
+    kind: 'cutout',
+    targets: [50, 50],
     cutsRequired: 1,
     outer: geom.outer,
     holes: geom.holes,

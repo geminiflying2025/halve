@@ -1,8 +1,8 @@
 import type { GradeTier, ThemeMode } from '../game/types.ts';
 
 /**
- * Pure Web Audio API tactile ASMR synthesizer.
- * Zero external audio files — crisp, instant, responsive across desktop & mobile.
+ * Tactile Web Audio API synthesizer + optional mobile haptics.
+ * Pure procedural synthesis — zero external files, crisp watchmaker precision.
  */
 class SoundEngine {
   private ctx: AudioContext | null = null;
@@ -21,6 +21,20 @@ class SoundEngine {
     this.theme = theme;
   }
 
+  public haptic(ms = 10) {
+    try {
+      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        navigator.vibrate(ms);
+      }
+    } catch {
+      // Ignore on unsupported browsers
+    }
+  }
+
+  private isDarkTheme(): boolean {
+    return this.theme === 'neon' || this.theme === 'blueprint';
+  }
+
   private ensureContext(): AudioContext | null {
     if (!this.enabled) return null;
     if (typeof window === 'undefined') return null;
@@ -37,7 +51,6 @@ class SoundEngine {
     return this.ctx;
   }
 
-  /** Subtle click when beginning a drag slice. */
   public playDragStart() {
     const ctx = this.ensureContext();
     if (!ctx) return;
@@ -45,24 +58,43 @@ class SoundEngine {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(this.theme === 'neon' ? 520 : 340, now);
-    osc.frequency.exponentialRampToValueAtTime(this.theme === 'neon' ? 760 : 480, now + 0.045);
-    gain.gain.setValueAtTime(0.05, now);
-    gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.05);
+    const dark = this.isDarkTheme();
+    osc.frequency.setValueAtTime(dark ? 540 : 350, now);
+    osc.frequency.exponentialRampToValueAtTime(dark ? 780 : 490, now + 0.042);
+    gain.gain.setValueAtTime(0.045, now);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.048);
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(now);
-    osc.stop(now + 0.055);
+    osc.stop(now + 0.052);
   }
 
-  /** Crisp tactile slice sound (filtered noise burst + harmonic blade snap). */
-  public playSlice() {
+  /** Crisp Swiss watchmaker micro-detent when crossing cardinal angles (0°/45°/90°). */
+  public playAngleTick() {
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(this.isDarkTheme() ? 1480 : 1120, now);
+    osc.frequency.exponentialRampToValueAtTime(620, now + 0.02);
+    gain.gain.setValueAtTime(0.032, now);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.024);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.028);
+  }
 
-    // 1. Short filtered white noise for paper/blade tear
-    const duration = 0.11;
+  public playSlice() {
+    this.haptic(12);
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const dark = this.isDarkTheme();
+
+    const duration = 0.115;
     const bufferSize = Math.floor(ctx.sampleRate * duration);
     const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
     const data = buffer.getChannelData(0);
@@ -76,9 +108,9 @@ class SoundEngine {
 
     const filter = ctx.createBiquadFilter();
     filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(this.theme === 'neon' ? 2800 : 1900, now);
-    filter.frequency.exponentialRampToValueAtTime(this.theme === 'neon' ? 6200 : 3600, now + duration);
-    filter.Q.value = this.theme === 'neon' ? 2.4 : 1.4;
+    filter.frequency.setValueAtTime(dark ? 2900 : 1950, now);
+    filter.frequency.exponentialRampToValueAtTime(dark ? 6400 : 3800, now + duration);
+    filter.Q.value = dark ? 2.4 : 1.4;
 
     const noiseGain = ctx.createGain();
     noiseGain.gain.setValueAtTime(0.18, now);
@@ -89,12 +121,11 @@ class SoundEngine {
     noiseGain.connect(ctx.destination);
     noise.start(now);
 
-    // 2. Crisp harmonic transient
     const osc = ctx.createOscillator();
     const oscGain = ctx.createGain();
-    osc.type = this.theme === 'neon' ? 'triangle' : 'sine';
-    osc.frequency.setValueAtTime(this.theme === 'neon' ? 980 : 620, now);
-    osc.frequency.exponentialRampToValueAtTime(this.theme === 'neon' ? 320 : 210, now + 0.08);
+    osc.type = dark ? 'triangle' : 'sine';
+    osc.frequency.setValueAtTime(dark ? 1020 : 640, now);
+    osc.frequency.exponentialRampToValueAtTime(dark ? 310 : 210, now + 0.08);
     oscGain.gain.setValueAtTime(0.11, now);
     oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
     osc.connect(oscGain);
@@ -103,21 +134,19 @@ class SoundEngine {
     osc.stop(now + 0.095);
   }
 
-  /** Musical pentatonic reward chime scaled by grade and combo. */
   public playResult(grade: GradeTier, combo = 1) {
+    if (grade === 'PERFECT') this.haptic(22);
     const ctx = this.ensureContext();
     if (!ctx) return;
-    const now = ctx.currentTime + 0.09; // Slightly after slice impact
+    const now = ctx.currentTime + 0.085;
 
-    // C major pentatonic scale frequencies
     const scale = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1318.51];
     const baseIdx = Math.min(scale.length - 1, Math.max(0, combo - 1));
 
     if (grade === 'PERFECT') {
-      // Shimmering major-9th arpeggio
       const chord = [523.25, 659.25, 783.99, 987.77, 1174.66];
       chord.forEach((freq, idx) => {
-        this.playTone(ctx, freq, now + idx * 0.045, 0.55, 0.085, 'sine');
+        this.playTone(ctx, freq, now + idx * 0.042, 0.56, 0.085, 'sine');
       });
       return;
     }
@@ -126,7 +155,7 @@ class SoundEngine {
       const f1 = scale[baseIdx];
       const f2 = scale[Math.min(scale.length - 1, baseIdx + 2)];
       this.playTone(ctx, f1, now, 0.32, 0.09, 'sine');
-      this.playTone(ctx, f2, now + 0.06, 0.42, 0.09, 'triangle');
+      this.playTone(ctx, f2, now + 0.055, 0.42, 0.09, 'triangle');
       return;
     }
 
@@ -140,12 +169,17 @@ class SoundEngine {
       return;
     }
 
-    // MISS — soft muted low double-thud
     this.playTone(ctx, 185, now, 0.16, 0.09, 'triangle');
     this.playTone(ctx, 145, now + 0.09, 0.22, 0.08, 'triangle');
   }
 
-  /** Soft bounce sound when a cut misses the shape or makes wrong piece count. */
+  public playBlitzTick(urgent = false) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    this.playTone(ctx, urgent ? 920 : 680, now, 0.045, urgent ? 0.07 : 0.04, 'sine');
+  }
+
   public playInvalid() {
     const ctx = this.ensureContext();
     if (!ctx) return;

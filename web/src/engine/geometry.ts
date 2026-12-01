@@ -36,7 +36,12 @@ export function dist(a: Vec2, b: Vec2): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-/** Algebraic signed area (positive = CCW in Cartesian, CW on screen). */
+export function rotateVec(v: Vec2, angle: number): Vec2 {
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  return { x: v.x * c - v.y * s, y: v.x * s + v.y * c };
+}
+
 export function signedArea(poly: Polygon): number {
   const n = poly.length;
   if (n < 3) return 0;
@@ -60,11 +65,17 @@ export function ensurePositiveOrientation(poly: Polygon): Polygon {
   return poly.map((p) => ({ x: p.x, y: p.y }));
 }
 
-export function shapeArea(outer: Polygon, holes: Polygon[] = []): number {
+/**
+ * Effective mass of a shape: solid area (outer - holes) + extra 1x weight for each 2x heavyCore.
+ */
+export function shapeArea(
+  outer: Polygon,
+  holes: Polygon[] = [],
+  heavyCores: Polygon[] = []
+): number {
   let a = polygonArea(outer);
-  for (const h of holes) {
-    a -= polygonArea(h);
-  }
+  for (const h of holes) a -= polygonArea(h);
+  for (const c of heavyCores) a += polygonArea(c);
   return Math.max(0, a);
 }
 
@@ -109,7 +120,6 @@ export function polygonCentroid(poly: Polygon): Vec2 {
   return { x: cx / (3 * a), y: cy / (3 * a) };
 }
 
-/** Ray-casting point-in-polygon test. */
 export function pointInPolygon(pt: Vec2, poly: Polygon): boolean {
   let inside = false;
   const n = poly.length;
@@ -158,10 +168,7 @@ function distToShapeBoundary(p: Vec2, outer: Polygon, holes: Polygon[]): number 
   return minD;
 }
 
-/**
- * Finds the best visual interior point (Pole of Inaccessibility approximation)
- * so percentage labels never overlap holes or fall outside concave pieces.
- */
+/** Pole of Inaccessibility approximation for crisp label placement inside any piece. */
 export function findVisualCenter(outer: Polygon, holes: Polygon[] = []): Vec2 {
   const centroid = polygonCentroid(outer);
   const bounds = getBounds(outer);
@@ -190,7 +197,6 @@ export function findVisualCenter(outer: Polygon, holes: Polygon[] = []): Vec2 {
     }
   }
 
-  // Two local refinement passes around bestPt
   let stepX = w / gridN;
   let stepY = h / gridN;
   for (let pass = 0; pass < 2; pass++) {
@@ -220,11 +226,7 @@ interface CutEvent {
   chainIdx: number;
 }
 
-/**
- * Exact half-plane clipping for ANY simple polygon (convex or arbitrarily concave).
- * Returns all disjoint simple positively-oriented polygons on the half-plane
- * { p : dot(p - origin, normal) >= 0 }.
- */
+/** Exact half-plane clipping for ANY simple polygon (convex or arbitrarily concave). */
 export function clipPolygonHalfPlane(
   rawPoly: Polygon,
   origin: Vec2,
@@ -235,18 +237,14 @@ export function clipPolygonHalfPlane(
   if (n < 3) return [];
 
   const norm = normalize(normal);
-  // Tangent T such that cross(T, norm) = +1 (positive half-plane is to the left of +T)
   const tangent: Vec2 = { x: norm.y, y: -norm.x };
 
-  // Compute signed distances with deterministic tiny perturbation to eliminate exact-0 degeneracies
   const dists: number[] = new Array(n);
   let posCount = 0;
   let negCount = 0;
   for (let i = 0; i < n; i++) {
     let d = dot(sub(poly[i], origin), norm);
-    if (Math.abs(d) < EPS) {
-      d = EPS;
-    }
+    if (Math.abs(d) < EPS) d = EPS;
     dists[i] = d;
     if (d > 0) posCount++;
     else negCount++;
@@ -255,7 +253,6 @@ export function clipPolygonHalfPlane(
   if (negCount === 0) return [poly];
   if (posCount === 0) return [];
 
-  // Find a vertex strictly in the negative half-plane so chains never wrap around index 0
   let startIdx = 0;
   for (let i = 0; i < n; i++) {
     if (dists[i] < 0) {
@@ -264,10 +261,8 @@ export function clipPolygonHalfPlane(
     }
   }
 
-  // Extract maximal open chains inside the positive half-plane
   const chains: Vec2[][] = [];
   const events: CutEvent[] = [];
-
   let inPos = false;
   let currentChain: Vec2[] = [];
 
@@ -280,7 +275,6 @@ export function clipPolygonHalfPlane(
     const dj = dists[j];
 
     if (di < 0 && dj > 0) {
-      // Entering positive half-plane
       const alpha = di / (di - dj);
       const inter: Vec2 = {
         x: vi.x + alpha * (vj.x - vi.x),
@@ -296,11 +290,8 @@ export function clipPolygonHalfPlane(
       });
       inPos = true;
     } else if (di > 0 && dj > 0) {
-      if (inPos) {
-        currentChain.push(vj);
-      }
+      if (inPos) currentChain.push(vj);
     } else if (di > 0 && dj < 0) {
-      // Exiting positive half-plane
       const alpha = di / (di - dj);
       const inter: Vec2 = {
         x: vi.x + alpha * (vj.x - vi.x),
@@ -320,15 +311,10 @@ export function clipPolygonHalfPlane(
     }
   }
 
-  if (chains.length === 0 || events.length !== chains.length * 2) {
-    return [];
-  }
+  if (chains.length === 0 || events.length !== chains.length * 2) return [];
 
-  // Sort all cut intersections along +T ascending.
-  // For any simple polygon, events strictly alternate X, E, X, E, ...
   events.sort((a, b) => a.t - b.t);
 
-  // Map each chain's exit X to the next chain's entry E along +T
   const nextChain = new Map<number, number>();
   for (let i = 0; i < events.length; i += 2) {
     const exitEv = events[i];
@@ -336,13 +322,10 @@ export function clipPolygonHalfPlane(
     if (exitEv && entryEv && exitEv.kind === 'X' && entryEv.kind === 'E') {
       nextChain.set(exitEv.chainIdx, entryEv.chainIdx);
     } else {
-      // Fallback: find matching pair robustly if numeric precision flipped near-identical t
       const pair = [exitEv, entryEv];
       const xEv = pair.find((e) => e?.kind === 'X');
       const eEv = pair.find((e) => e?.kind === 'E');
-      if (xEv && eEv) {
-        nextChain.set(xEv.chainIdx, eEv.chainIdx);
-      }
+      if (xEv && eEv) nextChain.set(xEv.chainIdx, eEv.chainIdx);
     }
   }
 
@@ -356,8 +339,7 @@ export function clipPolygonHalfPlane(
     let guard = 0;
     while (cur !== undefined && !visited.has(cur) && guard <= chains.length) {
       visited.add(cur);
-      const chain = chains[cur];
-      for (const pt of chain) {
+      for (const pt of chains[cur]) {
         if (loop.length === 0 || dist(loop[loop.length - 1], pt) > 1e-5) {
           loop.push(pt);
         }
@@ -376,7 +358,6 @@ export function clipPolygonHalfPlane(
   return results;
 }
 
-/** Checks whether the finite segment (a, b) actually crosses the polygon's interior. */
 export function segmentCrossesPolygon(line: CutLine, poly: Polygon): boolean {
   const d = sub(line.b, line.a);
   const segLen = len(d);
@@ -384,8 +365,6 @@ export function segmentCrossesPolygon(line: CutLine, poly: Polygon): boolean {
   const dir = scale(d, 1 / segLen);
   const norm: Vec2 = { x: -dir.y, y: dir.x };
 
-  // Find all intersections of infinite line with polygon edges and check if at least
-  // one interior chord overlaps the user's drawn segment [0, segLen] (with generous slack)
   const ts: number[] = [];
   const n = poly.length;
   for (let i = 0; i < n; i++) {
@@ -397,17 +376,14 @@ export function segmentCrossesPolygon(line: CutLine, poly: Polygon): boolean {
       const alpha = d1 / (d1 - d2);
       const ix = p1.x + alpha * (p2.x - p1.x);
       const iy = p1.y + alpha * (p2.y - p1.y);
-      const t = dot(sub({ x: ix, y: iy }, line.a), dir);
-      ts.push(t);
+      ts.push(dot(sub({ x: ix, y: iy }, line.a), dir));
     }
   }
 
   if (ts.length < 2) return false;
   ts.sort((a, b) => a - b);
-  // Check if any inside interval [ts[2k], ts[2k+1]] overlaps [0, segLen]
   const minInside = ts[0];
   const maxInside = ts[ts.length - 1];
-  // Require the user's stroke to span at least 35% of the chord or overlap meaningfully
   const overlapStart = Math.max(0, minInside);
   const overlapEnd = Math.min(segLen, maxInside);
   return overlapEnd - overlapStart > Math.min(0.08, (maxInside - minInside) * 0.25);
@@ -418,17 +394,20 @@ let pieceCounter = 0;
 export function makePiece(
   outer: Polygon,
   holes: Polygon[] = [],
-  tintIndex = 0
+  tintIndex = 0,
+  heavyCores: Polygon[] = []
 ): Piece {
   const cleanOuter = ensurePositiveOrientation(outer);
   const cleanHoles = holes.map((h) => ensurePositiveOrientation(h));
-  const area = shapeArea(cleanOuter, cleanHoles);
+  const cleanCores = heavyCores.map((c) => ensurePositiveOrientation(c));
+  const area = shapeArea(cleanOuter, cleanHoles, cleanCores);
   const labelPoint = findVisualCenter(cleanOuter, cleanHoles);
   pieceCounter++;
   return {
     id: `p_${pieceCounter}`,
     outer: cleanOuter,
     holes: cleanHoles,
+    heavyCores: cleanCores,
     area,
     labelPoint,
     offset: { x: 0, y: 0 },
@@ -446,10 +425,7 @@ export interface SplitPieceResult {
   cutSegments: Array<{ a: Vec2; b: Vec2 }>;
 }
 
-/**
- * Splits a Piece (outer + holes) by an infinite line passing through cut.a -> cut.b.
- * Returns separated positive-side and negative-side pieces plus the visible cut segments.
- */
+/** Splits a Piece (outer + holes + 2x heavyCores) by an infinite line. */
 export function splitPiece(piece: Piece, cut: CutLine): SplitPieceResult {
   const dir = normalize(sub(cut.b, cut.a));
   const normal: Vec2 = { x: -dir.y, y: dir.x };
@@ -469,35 +445,44 @@ export function splitPiece(piece: Piece, cut: CutLine): SplitPieceResult {
     negHolesAll.push(...clipPolygonHalfPlane(h, cut.a, negNormal));
   }
 
-  const assignHoles = (outers: Polygon[], holes: Polygon[], tintBase: number): Piece[] => {
+  const posCoresAll: Polygon[] = [];
+  const negCoresAll: Polygon[] = [];
+  for (const c of piece.heavyCores) {
+    posCoresAll.push(...clipPolygonHalfPlane(c, cut.a, normal));
+    negCoresAll.push(...clipPolygonHalfPlane(c, cut.a, negNormal));
+  }
+
+  const assemblePieces = (
+    outers: Polygon[],
+    holes: Polygon[],
+    cores: Polygon[],
+    tintBase: number
+  ): Piece[] => {
     const out: Piece[] = [];
     for (let i = 0; i < outers.length; i++) {
       const o = outers[i];
-      const assigned: Polygon[] = [];
+      const assignedHoles: Polygon[] = [];
       for (const h of holes) {
-        const sample = findVisualCenter(h);
-        if (pointInPolygon(sample, o)) {
-          assigned.push(h);
-        }
+        if (pointInPolygon(findVisualCenter(h), o)) assignedHoles.push(h);
       }
-      const p = makePiece(o, assigned, tintBase + i);
-      if (p.area > 1e-5) {
-        out.push(p);
+      const assignedCores: Polygon[] = [];
+      for (const c of cores) {
+        if (pointInPolygon(findVisualCenter(c), o)) assignedCores.push(c);
       }
+      const p = makePiece(o, assignedHoles, tintBase + i, assignedCores);
+      if (p.area > 1e-5) out.push(p);
     }
     return out;
   };
 
-  const posPieces = assignHoles(posOuters, posHolesAll, 0);
-  const negPieces = assignHoles(negOuters, negHolesAll, 1);
+  const posPieces = assemblePieces(posOuters, posHolesAll, posCoresAll, 0);
+  const negPieces = assemblePieces(negOuters, negHolesAll, negCoresAll, 1);
 
   if (posPieces.length === 0 || negPieces.length === 0) {
     return { didSplit: false, posPieces: [], negPieces: [], cutSegments: [] };
   }
 
-  // Compute exact visible cut segments across solid material (outer minus holes)
   const cutSegments = computeCutChordSegments(piece.outer, piece.holes, cut.a, dir, normal);
-
   return { didSplit: true, posPieces, negPieces, cutSegments };
 }
 
@@ -526,9 +511,7 @@ function getLinePolygonIntervals(
   ts.sort((a, b) => a - b);
   const intervals: Array<[number, number]> = [];
   for (let i = 0; i + 1 < ts.length; i += 2) {
-    if (ts[i + 1] - ts[i] > 1e-5) {
-      intervals.push([ts[i], ts[i + 1]]);
-    }
+    if (ts[i + 1] - ts[i] > 1e-5) intervals.push([ts[i], ts[i + 1]]);
   }
   return intervals;
 }
@@ -562,8 +545,7 @@ function computeCutChordSegments(
 ): Array<{ a: Vec2; b: Vec2 }> {
   let solid = getLinePolygonIntervals(outer, origin, dir, normal);
   for (const h of holes) {
-    const holeInts = getLinePolygonIntervals(h, origin, dir, normal);
-    solid = subtractIntervals(solid, holeInts);
+    solid = subtractIntervals(solid, getLinePolygonIntervals(h, origin, dir, normal));
   }
   return solid.map(([s, e]) => ({
     a: add(origin, scale(dir, s)),
@@ -571,27 +553,31 @@ function computeCutChordSegments(
   }));
 }
 
-/**
- * Returns the exact solid chord segments where a drag line pierces the given pieces.
- * Used for real-time edge-piercing markers & internal tension wire rendering while dragging.
- */
 export function getLiveCutSegments(
   pieces: Piece[],
-  line: CutLine
+  line: CutLine,
+  shapeAngle = 0
 ): Array<{ a: Vec2; b: Vec2 }> {
-  const d = sub(line.b, line.a);
+  const localLine: CutLine =
+    Math.abs(shapeAngle) > 1e-6
+      ? { a: rotateVec(line.a, -shapeAngle), b: rotateVec(line.b, -shapeAngle) }
+      : line;
+
+  const d = sub(localLine.b, localLine.a);
   if (len(d) < 1e-4) return [];
   const dir = normalize(d);
   const normal: Vec2 = { x: -dir.y, y: dir.x };
   const result: Array<{ a: Vec2; b: Vec2 }> = [];
 
   for (const piece of pieces) {
-    const localOrigin = sub(line.a, piece.offset);
+    const localOrigin = sub(localLine.a, piece.offset);
     const segs = computeCutChordSegments(piece.outer, piece.holes, localOrigin, dir, normal);
     for (const seg of segs) {
+      const wa = add(seg.a, piece.offset);
+      const wb = add(seg.b, piece.offset);
       result.push({
-        a: add(seg.a, piece.offset),
-        b: add(seg.b, piece.offset),
+        a: Math.abs(shapeAngle) > 1e-6 ? rotateVec(wa, shapeAngle) : wa,
+        b: Math.abs(shapeAngle) > 1e-6 ? rotateVec(wb, shapeAngle) : wb,
       });
     }
   }
@@ -599,14 +585,15 @@ export function getLiveCutSegments(
 }
 
 /**
- * Binary-searches along the normal of the player's cut angle to find the exact
- * parallel line that achieves the target area ratio (e.g. 50% or 33.3%/66.7%).
+ * Binary-searches parallel to the player's cut angle for exact target weight ratio
+ * (accounts for holes AND 2x heavyCores!).
  */
 export function findParallelIdealCut(
   outer: Polygon,
   holes: Polygon[],
   playerCut: CutLine,
-  targets: number[]
+  targets: number[],
+  heavyCores: Polygon[] = []
 ): { a: Vec2; b: Vec2; targetPct: number } | null {
   if (targets.length !== 2) return null;
   const d = sub(playerCut.b, playerCut.a);
@@ -614,10 +601,9 @@ export function findParallelIdealCut(
 
   const dir = normalize(d);
   const normal: Vec2 = { x: -dir.y, y: dir.x };
-  const total = shapeArea(outer, holes);
+  const total = shapeArea(outer, holes, heavyCores);
   if (total < 1e-6) return null;
 
-  // Project all outer vertices onto normal to bound binary search range [minS, maxS]
   let minS = Infinity;
   let maxS = -Infinity;
   for (const v of outer) {
@@ -626,42 +612,36 @@ export function findParallelIdealCut(
     if (s > maxS) maxS = s;
   }
 
-  const areaOnPosSide = (s: number): number => {
+  const massOnPosSide = (s: number): number => {
     const origin = scale(normal, s);
-    const posOuters = clipPolygonHalfPlane(outer, origin, normal);
-    let area = 0;
-    for (const o of posOuters) area += polygonArea(o);
+    let m = 0;
+    for (const o of clipPolygonHalfPlane(outer, origin, normal)) m += polygonArea(o);
     for (const h of holes) {
-      const posHoles = clipPolygonHalfPlane(h, origin, normal);
-      for (const ph of posHoles) area -= polygonArea(ph);
+      for (const ph of clipPolygonHalfPlane(h, origin, normal)) m -= polygonArea(ph);
     }
-    return Math.max(0, area);
+    for (const c of heavyCores) {
+      for (const pc of clipPolygonHalfPlane(c, origin, normal)) m += polygonArea(pc);
+    }
+    return Math.max(0, m);
   };
 
-  // Pick whichever target fraction (t0 or t1) matches the player's positive-side cut closer
   const playerS = dot(playerCut.a, normal);
-  const playerPosPct = (areaOnPosSide(playerS) / total) * 100;
+  const playerPosPct = (massOnPosSide(playerS) / total) * 100;
   const tA = targets[0];
   const tB = targets[1];
   const chosenTarget =
     Math.abs(playerPosPct - tA) <= Math.abs(playerPosPct - tB) ? tA : tB;
-  const targetArea = (chosenTarget / 100) * total;
+  const targetMass = (chosenTarget / 100) * total;
 
-  // areaOnPosSide(s) is monotonically decreasing with s
   let lo = minS;
   let hi = maxS;
   for (let iter = 0; iter < 24; iter++) {
     const mid = (lo + hi) * 0.5;
-    if (areaOnPosSide(mid) > targetArea) {
-      lo = mid;
-    } else {
-      hi = mid;
-    }
+    if (massOnPosSide(mid) > targetMass) lo = mid;
+    else hi = mid;
   }
 
-  const bestS = (lo + hi) * 0.5;
-  const bestOrigin = scale(normal, bestS);
-  // Span slightly past the outer polygon along dir for clean drafting presentation
+  const bestOrigin = scale(normal, (lo + hi) * 0.5);
   let minT = Infinity;
   let maxT = -Infinity;
   for (const v of outer) {
@@ -678,9 +658,84 @@ export function findParallelIdealCut(
 }
 
 /**
- * Computes outline segments for a Piece, removing phantom edge segments where a hole
- * touches the outer polygon boundary (which happens when a cut slices right through a hole).
+ * Finds the exact ideal balancing cut angle passing through an Anchor Pin.
  */
+export function findPivotedIdealCut(
+  outer: Polygon,
+  holes: Polygon[],
+  pin: Vec2,
+  targets: number[],
+  heavyCores: Polygon[] = []
+): { a: Vec2; b: Vec2; targetPct: number } | null {
+  if (targets.length !== 2) return null;
+  const total = shapeArea(outer, holes, heavyCores);
+  if (total < 1e-6) return null;
+
+  const targetFrac = targets[0] / 100;
+
+  const posFracAtAngle = (theta: number): number => {
+    const dir = { x: Math.cos(theta), y: Math.sin(theta) };
+    const normal = { x: -dir.y, y: dir.x };
+    let m = 0;
+    for (const o of clipPolygonHalfPlane(outer, pin, normal)) m += polygonArea(o);
+    for (const h of holes) {
+      for (const ph of clipPolygonHalfPlane(h, pin, normal)) m -= polygonArea(ph);
+    }
+    for (const c of heavyCores) {
+      for (const pc of clipPolygonHalfPlane(c, pin, normal)) m += polygonArea(pc);
+    }
+    return Math.max(0, m) / total;
+  };
+
+  // Sample 36 angles over [0, PI] to find a root bracket where f(theta) = posFrac - targetFrac crosses 0
+  const steps = 36;
+  let bracketLo: number | null = null;
+  let bracketHi: number | null = null;
+  let prevTheta = 0;
+  let prevVal = posFracAtAngle(0) - targetFrac;
+
+  for (let i = 1; i <= steps; i++) {
+    const theta = (i / steps) * Math.PI;
+    const val = posFracAtAngle(theta) - targetFrac;
+    if (prevVal === 0 || (prevVal < 0 && val >= 0) || (prevVal > 0 && val <= 0)) {
+      bracketLo = prevTheta;
+      bracketHi = theta;
+      break;
+    }
+    prevTheta = theta;
+    prevVal = val;
+  }
+
+  if (bracketLo === null || bracketHi === null) return null;
+
+  let lo = bracketLo;
+  let hi = bracketHi;
+  const loVal = posFracAtAngle(lo) - targetFrac;
+  for (let iter = 0; iter < 22; iter++) {
+    const mid = (lo + hi) * 0.5;
+    const mv = posFracAtAngle(mid) - targetFrac;
+    if ((loVal <= 0 && mv <= 0) || (loVal >= 0 && mv >= 0)) lo = mid;
+    else hi = mid;
+  }
+
+  const bestTheta = (lo + hi) * 0.5;
+  const dir = { x: Math.cos(bestTheta), y: Math.sin(bestTheta) };
+  let minT = Infinity;
+  let maxT = -Infinity;
+  for (const v of outer) {
+    const t = dot(sub(v, pin), dir);
+    if (t < minT) minT = t;
+    if (t > maxT) maxT = t;
+  }
+  const pad = 0.14;
+  return {
+    a: add(pin, scale(dir, minT - pad)),
+    b: add(pin, scale(dir, maxT + pad)),
+    targetPct: targets[0],
+  };
+}
+
+/** Computes outline segments for a Piece, removing phantom strokes where a hole touches outer boundary. */
 export function getVisibleBorderSegments(piece: Piece): Array<{ a: Vec2; b: Vec2 }> {
   const segments: Array<{ a: Vec2; b: Vec2 }> = [];
   const addPolySegments = (poly: Polygon) => {
@@ -695,7 +750,6 @@ export function getVisibleBorderSegments(piece: Piece): Array<{ a: Vec2; b: Vec2
     return segments;
   }
 
-  // Gather all hole segments to subtract overlapping collinear boundary portions from outer (and vice versa)
   const outerSegs: Array<{ a: Vec2; b: Vec2 }> = [];
   for (let i = 0; i < piece.outer.length; i++) {
     outerSegs.push({ a: piece.outer[i], b: piece.outer[(i + 1) % piece.outer.length] });
@@ -728,14 +782,11 @@ export function getVisibleBorderSegments(piece: Piece): Array<{ a: Vec2; b: Vec2
           const t2 = dot(sub(blk.b, seg.a), dir);
           const lo = Math.max(0, Math.min(t1, t2));
           const hi = Math.min(segLen, Math.max(t1, t2));
-          if (hi - lo > 1e-4) {
-            overlaps.push([lo, hi]);
-          }
+          if (hi - lo > 1e-4) overlaps.push([lo, hi]);
         }
       }
 
-      const remaining = subtractIntervals([[0, segLen]], overlaps);
-      for (const [s, e] of remaining) {
+      for (const [s, e] of subtractIntervals([[0, segLen]], overlaps)) {
         result.push({
           a: add(seg.a, scale(dir, s)),
           b: add(seg.a, scale(dir, e)),

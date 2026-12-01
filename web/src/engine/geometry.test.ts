@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   clipPolygonHalfPlane,
   findParallelIdealCut,
+  findPivotedIdealCut,
   findVisualCenter,
   makePiece,
   pointInShape,
@@ -142,5 +143,34 @@ const idealDonut = findParallelIdealCut(
 );
 assert.ok(idealDonut !== null, 'ideal donut cut found');
 approx(idealDonut.a.y, 0, 1e-4, 'ideal horizontal cut on centered donut is y=0');
+
+// 7. Heavy Core 2x effective mass conservation & ideal cut shift
+const offCore = [
+  { x: 0.2, y: -0.4 },
+  { x: 0.8, y: -0.4 },
+  { x: 0.8, y: 0.4 },
+  { x: 0.2, y: 0.4 },
+]; // area 0.48 on right side
+const heavySq = makePiece(square, [], 0, [offCore]);
+approx(heavySq.area, 4 + 0.48, 1e-5, 'heavy core adds 1x mass');
+const heavySplit = splitPiece(heavySq, { a: { x: 0, y: -2 }, b: { x: 0, y: 2 } });
+const heavyTotal =
+  heavySplit.posPieces.reduce((s, p) => s + p.area, 0) +
+  heavySplit.negPieces.reduce((s, p) => s + p.area, 0);
+approx(heavyTotal, 4.48, 1e-5, 'heavy mass conserved');
+const heavyIdeal = findParallelIdealCut(
+  square,
+  [],
+  { a: { x: 0, y: -2 }, b: { x: 0, y: 2 } },
+  [50, 50],
+  [offCore]
+);
+assert.ok(heavyIdeal !== null && heavyIdeal.a.x > 0.08, 'ideal cut shifts toward heavy core');
+
+// 8. Pivoted ideal cut through an off-center pin
+const pivotedIdeal = findPivotedIdealCut(square, [], { x: 0.3, y: 0.2 }, [50, 50]);
+assert.ok(pivotedIdeal !== null, 'pivoted ideal cut found');
+const pivSplit = splitPiece(sqPiece, { a: pivotedIdeal.a, b: pivotedIdeal.b });
+approx(pivSplit.posPieces[0].area / sqPiece.area, 0.5, 1e-3, 'pivoted ideal cut yields 50%');
 
 console.log('✅ All geometry engine tests passed!');
