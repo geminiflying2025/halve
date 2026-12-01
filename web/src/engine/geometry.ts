@@ -572,6 +572,112 @@ function computeCutChordSegments(
 }
 
 /**
+ * Returns the exact solid chord segments where a drag line pierces the given pieces.
+ * Used for real-time edge-piercing markers & internal tension wire rendering while dragging.
+ */
+export function getLiveCutSegments(
+  pieces: Piece[],
+  line: CutLine
+): Array<{ a: Vec2; b: Vec2 }> {
+  const d = sub(line.b, line.a);
+  if (len(d) < 1e-4) return [];
+  const dir = normalize(d);
+  const normal: Vec2 = { x: -dir.y, y: dir.x };
+  const result: Array<{ a: Vec2; b: Vec2 }> = [];
+
+  for (const piece of pieces) {
+    const localOrigin = sub(line.a, piece.offset);
+    const segs = computeCutChordSegments(piece.outer, piece.holes, localOrigin, dir, normal);
+    for (const seg of segs) {
+      result.push({
+        a: add(seg.a, piece.offset),
+        b: add(seg.b, piece.offset),
+      });
+    }
+  }
+  return result;
+}
+
+/**
+ * Binary-searches along the normal of the player's cut angle to find the exact
+ * parallel line that achieves the target area ratio (e.g. 50% or 33.3%/66.7%).
+ */
+export function findParallelIdealCut(
+  outer: Polygon,
+  holes: Polygon[],
+  playerCut: CutLine,
+  targets: number[]
+): { a: Vec2; b: Vec2; targetPct: number } | null {
+  if (targets.length !== 2) return null;
+  const d = sub(playerCut.b, playerCut.a);
+  if (len(d) < 1e-4) return null;
+
+  const dir = normalize(d);
+  const normal: Vec2 = { x: -dir.y, y: dir.x };
+  const total = shapeArea(outer, holes);
+  if (total < 1e-6) return null;
+
+  // Project all outer vertices onto normal to bound binary search range [minS, maxS]
+  let minS = Infinity;
+  let maxS = -Infinity;
+  for (const v of outer) {
+    const s = dot(v, normal);
+    if (s < minS) minS = s;
+    if (s > maxS) maxS = s;
+  }
+
+  const areaOnPosSide = (s: number): number => {
+    const origin = scale(normal, s);
+    const posOuters = clipPolygonHalfPlane(outer, origin, normal);
+    let area = 0;
+    for (const o of posOuters) area += polygonArea(o);
+    for (const h of holes) {
+      const posHoles = clipPolygonHalfPlane(h, origin, normal);
+      for (const ph of posHoles) area -= polygonArea(ph);
+    }
+    return Math.max(0, area);
+  };
+
+  // Pick whichever target fraction (t0 or t1) matches the player's positive-side cut closer
+  const playerS = dot(playerCut.a, normal);
+  const playerPosPct = (areaOnPosSide(playerS) / total) * 100;
+  const tA = targets[0];
+  const tB = targets[1];
+  const chosenTarget =
+    Math.abs(playerPosPct - tA) <= Math.abs(playerPosPct - tB) ? tA : tB;
+  const targetArea = (chosenTarget / 100) * total;
+
+  // areaOnPosSide(s) is monotonically decreasing with s
+  let lo = minS;
+  let hi = maxS;
+  for (let iter = 0; iter < 24; iter++) {
+    const mid = (lo + hi) * 0.5;
+    if (areaOnPosSide(mid) > targetArea) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  const bestS = (lo + hi) * 0.5;
+  const bestOrigin = scale(normal, bestS);
+  // Span slightly past the outer polygon along dir for clean drafting presentation
+  let minT = Infinity;
+  let maxT = -Infinity;
+  for (const v of outer) {
+    const t = dot(v, dir);
+    if (t < minT) minT = t;
+    if (t > maxT) maxT = t;
+  }
+  const pad = 0.14;
+  return {
+    a: add(bestOrigin, scale(dir, minT - pad)),
+    b: add(bestOrigin, scale(dir, maxT + pad)),
+    targetPct: chosenTarget,
+  };
+}
+
+/**
  * Computes outline segments for a Piece, removing phantom edge segments where a hole
  * touches the outer polygon boundary (which happens when a cut slices right through a hole).
  */

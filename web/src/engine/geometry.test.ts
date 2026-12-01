@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   clipPolygonHalfPlane,
+  findParallelIdealCut,
   findVisualCenter,
   makePiece,
   pointInShape,
@@ -122,5 +123,24 @@ for (let k = 0; k < 24; k++) {
 }
 const starCenter = findVisualCenter(star);
 assert.equal(pointInShape(starCenter, star), true, 'star visual center inside');
+
+// 6. Parallel ideal cut binary search verification
+const ideal = findParallelIdealCut(
+  square,
+  [],
+  { a: { x: 0.35, y: -2 }, b: { x: 0.35, y: 2 } },
+  [50, 50]
+);
+assert.ok(ideal !== null, 'ideal cut found');
+approx(ideal.a.x, 0, 1e-4, 'ideal vertical cut on square is x=0');
+
+const idealDonut = findParallelIdealCut(
+  square,
+  [hole],
+  { a: { x: -2, y: 0.3 }, b: { x: 2, y: 0.3 } },
+  [50, 50]
+);
+assert.ok(idealDonut !== null, 'ideal donut cut found');
+approx(idealDonut.a.y, 0, 1e-4, 'ideal horizontal cut on centered donut is y=0');
 
 console.log('✅ All geometry engine tests passed!');

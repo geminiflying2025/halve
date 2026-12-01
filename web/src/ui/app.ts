@@ -2,6 +2,7 @@ import { sound } from '../engine/audio.ts';
 import {
   add,
   dist,
+  findParallelIdealCut,
   makePiece,
   normalize,
   scale,
@@ -11,14 +12,14 @@ import {
 } from '../engine/geometry.ts';
 import { getDayNumber, getTodayUtcKey, msUntilNextUtcDay } from '../engine/prng.ts';
 import { generateDailyPuzzles, generateEndlessPuzzle } from '../engine/puzzles.ts';
-import { GameRenderer } from '../engine/renderer.ts';
+import { GameRenderer, type IdealCutOverlay } from '../engine/renderer.ts';
 import {
   fetchDailyStats,
   fetchEndlessLeaderboard,
   submitDailyRun,
   submitEndlessScore,
 } from '../game/api.ts';
-import { buildShareText, evaluateCut, getOverallRank, gradeEmoji } from '../game/scoring.ts';
+import { buildShareText, evaluateCut, getOverallRank } from '../game/scoring.ts';
 import {
   getNickname,
   getPlayerId,
@@ -40,6 +41,7 @@ import type {
   CutLine,
   DailyProgress,
   GameMode,
+  GradeTier,
   LeaderboardEntry,
   Piece,
   PuzzleDef,
@@ -47,6 +49,7 @@ import type {
   ThemeMode,
   Vec2,
 } from '../game/types.ts';
+import { ICONS } from './icons.ts';
 
 export class HalveApp {
   private root: HTMLElement;
@@ -81,10 +84,12 @@ export class HalveApp {
   private totalArea = 1;
   private cutsMade = 0;
   private completedCuts: CutLine[] = [];
+  private idealCut: IdealCutOverlay | null = null;
   private roundDone = false;
   private lastResult: RoundResult | null = null;
   private showPercentages = false;
   private revealProgress = 0;
+  private entranceProgress = 0;
   private shakeAmount = 0;
   private freezeUntil = 0;
   private showGuideHint = !hasOnboarded();
@@ -147,7 +152,7 @@ export class HalveApp {
     document.documentElement.setAttribute('data-theme', theme);
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute('content', theme === 'neon' ? '#090B14' : '#F5F1E8');
+      meta.setAttribute('content', theme === 'neon' ? '#070911' : '#F3EEE3');
     }
     sound.setTheme(theme);
     saveTheme(theme);
@@ -157,8 +162,11 @@ export class HalveApp {
     this.root.innerHTML = `
       <header class="topbar">
         <div class="brand">
-          <h1 class="brand-title">HALVE</h1>
-          <span class="brand-tag" id="brand-tag">DAILY #${this.dayNumber}</span>
+          <span class="brand-mark">${ICONS.logo}</span>
+          <div class="brand-word">
+            <h1 class="brand-title">HALVE</h1>
+            <span class="brand-tag" id="brand-tag">№ ${String(this.dayNumber).padStart(2, '0')}</span>
+          </div>
         </div>
 
         <nav class="mode-switch" aria-label="Game Mode">
@@ -167,7 +175,7 @@ export class HalveApp {
         </nav>
 
         <div class="controls">
-          <button class="icon-btn" id="btn-leaderboard" title="Global Leaderboard" aria-label="Leaderboard">🏆</button>
+          <button class="icon-btn" id="btn-leaderboard" title="Global Leaderboard" aria-label="Leaderboard">${ICONS.trophy}</button>
           <button class="icon-btn" id="btn-theme" title="Switch Theme" aria-label="Switch Theme"></button>
           <button class="icon-btn" id="btn-sound" title="Toggle Sound" aria-label="Toggle Sound"></button>
         </div>
@@ -197,10 +205,11 @@ export class HalveApp {
     const soundBtn = this.root.querySelector('#btn-sound') as HTMLButtonElement;
     const tag = this.root.querySelector('#brand-tag') as HTMLElement;
 
-    themeBtn.textContent = this.theme === 'paper' ? '✦' : '☀';
+    themeBtn.innerHTML = this.theme === 'paper' ? ICONS.moon : ICONS.sun;
     themeBtn.title = this.theme === 'paper' ? 'Switch to Neon Glass' : 'Switch to Warm Paper';
-    soundBtn.textContent = this.soundOn ? '🔊' : '🔇';
-    tag.textContent = this.mode === 'daily' ? `DAILY #${this.dayNumber}` : 'ENDLESS';
+    soundBtn.innerHTML = this.soundOn ? ICONS.soundOn : ICONS.soundOff;
+    tag.textContent =
+      this.mode === 'daily' ? `№ ${String(this.dayNumber).padStart(2, '0')}` : 'ARCADE';
 
     this.root.querySelectorAll('.mode-btn').forEach((btn) => {
       const m = btn.getAttribute('data-mode');
@@ -211,7 +220,6 @@ export class HalveApp {
   private bindEvents() {
     window.addEventListener('resize', () => this.renderer.resize());
 
-    // Mode switching
     this.root.querySelectorAll('.mode-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextMode = btn.getAttribute('data-mode') as GameMode;
@@ -220,13 +228,11 @@ export class HalveApp {
       });
     });
 
-    // Theme toggle
     this.root.querySelector('#btn-theme')?.addEventListener('click', () => {
       this.applyTheme(this.theme === 'paper' ? 'neon' : 'paper');
       this.syncTopControls();
     });
 
-    // Sound toggle
     this.root.querySelector('#btn-sound')?.addEventListener('click', () => {
       this.soundOn = !this.soundOn;
       sound.setEnabled(this.soundOn);
@@ -234,26 +240,20 @@ export class HalveApp {
       this.syncTopControls();
     });
 
-    // Leaderboard modal
     this.root.querySelector('#btn-leaderboard')?.addEventListener('click', () => {
       this.openLeaderboard();
     });
 
-    // Close modal on backdrop click
     const overlay = this.root.querySelector('#modal-overlay') as HTMLElement;
     overlay.addEventListener('click', (e) => {
-      if (e.target === overlay) {
-        this.closeModal();
-      }
+      if (e.target === overlay) this.closeModal();
     });
 
-    // Pointer slicing events on canvas
     this.canvas.addEventListener('pointerdown', (e) => this.onPointerDown(e));
     this.canvas.addEventListener('pointermove', (e) => this.onPointerMove(e));
     this.canvas.addEventListener('pointerup', (e) => this.onPointerUp(e));
     this.canvas.addEventListener('pointercancel', (e) => this.onPointerCancel(e));
 
-    // Keyboard shortcuts (Space/Enter for Next, Escape to close modal)
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.activeModal !== 'none') {
         this.closeModal();
@@ -308,10 +308,12 @@ export class HalveApp {
     this.totalArea = piece.area;
     this.cutsMade = 0;
     this.completedCuts = [];
+    this.idealCut = null;
     this.roundDone = false;
     this.lastResult = null;
     this.showPercentages = false;
     this.revealProgress = 0;
+    this.entranceProgress = 0;
     this.dragging = false;
     this.dragStart = null;
     this.dragEnd = null;
@@ -321,56 +323,77 @@ export class HalveApp {
     this.renderFooter();
   }
 
+  private renderRatioRuler(targets: number[]): string {
+    const slices = targets
+      .map(
+        (t) =>
+          `<span class="ratio-slice" style="flex:${t}">${Math.round(t)}%</span>`
+      )
+      .join('');
+    return `<div class="ratio-ruler" aria-label="Target ratio">${slices}</div>`;
+  }
+
   private renderHud() {
     const hud = this.root.querySelector('#hud') as HTMLElement;
     const p = this.currentPuzzle;
-    const targetText = p.targets
-      .map((t) => `${Math.round(t)}%`)
-      .join(' / ');
-    const cutTag =
+    const cutPill =
       p.cutsRequired > 1
-        ? `Cut ${Math.min(this.cutsMade + 1, p.cutsRequired)}/${p.cutsRequired} · ${targetText}`
-        : `Goal ${targetText}`;
+        ? `<span class="cut-badge">CUT ${Math.min(this.cutsMade + 1, p.cutsRequired)}/${p.cutsRequired}</span>`
+        : '';
 
     if (this.mode === 'daily') {
-      const dots = this.dailyPuzzles
+      const segs = this.dailyPuzzles
         .map((_, idx) => {
           const res = this.dailyProgress.results[idx];
           if (res) {
-            return `<span class="round-dot grade-${res.grade}" title="Round ${idx + 1}: ${res.grade}"></span>`;
+            return `<span class="round-seg grade-${res.grade}" title="Round ${idx + 1}: ${res.grade}"></span>`;
           }
           const isCur = idx === this.dailyIndex && !this.dailyProgress.completed;
-          return `<span class="round-dot ${isCur ? 'current' : ''}"></span>`;
+          return `<span class="round-seg ${isCur ? 'current' : ''}"></span>`;
         })
         .join('');
 
       hud.innerHTML = `
-        <div class="hud-row">
-          <div class="round-dots">${dots}</div>
+        <div class="hud-top-row">
+          <div class="round-track">${segs}</div>
         </div>
-        <div class="puzzle-heading">
-          <span class="puzzle-title">${this.dailyIndex + 1}/5 · ${p.title}</span>
-          <span class="target-pill">${cutTag}</span>
+        <div class="puzzle-meta">
+          <span class="puzzle-kicker">0${this.dailyIndex + 1}/05</span>
+          <span class="puzzle-title">${p.title}</span>
+          ${this.renderRatioRuler(p.targets)}
+          ${cutPill}
         </div>
       `;
     } else {
       const heartsHtml = [0, 1, 2]
-        .map((i) => `<span class="heart ${i >= this.endlessHearts ? 'lost' : ''}">♥</span>`)
+        .map(
+          (i) =>
+            `<span class="heart ${i >= this.endlessHearts ? 'lost' : ''}">${ICONS.heart}</span>`
+        )
         .join('');
       const best = loadBestEndless();
+      const hotClass = this.endlessStreak >= 3 ? 'streak-hot' : '';
       hud.innerHTML = `
-        <div class="hud-row endless-stats">
+        <div class="hud-top-row endless-bar">
           <div class="hearts" aria-label="Lives">${heartsHtml}</div>
-          <span class="stat-chip">Score <strong>${this.endlessScore}</strong></span>
-          <span class="stat-chip">🔥 <strong>${this.endlessStreak}</strong></span>
-          <span class="stat-chip">Best <strong>${Math.max(best.score, this.endlessScore)}</strong></span>
+          <span class="stat-chip">SCORE <strong>${this.endlessScore}</strong></span>
+          <span class="stat-chip ${hotClass}">${ICONS.flame} <strong>${this.endlessStreak}</strong></span>
+          <span class="stat-chip">BEST <strong>${Math.max(best.score, this.endlessScore)}</strong></span>
         </div>
-        <div class="puzzle-heading">
-          <span class="puzzle-title">Lv.${this.endlessLevel} · ${p.title}</span>
-          <span class="target-pill">${cutTag}</span>
+        <div class="puzzle-meta">
+          <span class="puzzle-kicker">LV.${String(this.endlessLevel).padStart(2, '0')}</span>
+          <span class="puzzle-title">${p.title}</span>
+          ${this.renderRatioRuler(p.targets)}
+          ${cutPill}
         </div>
       `;
     }
+  }
+
+  private gradeIcon(grade: GradeTier): string {
+    if (grade === 'PERFECT') return ICONS.diamond;
+    if (grade === 'RAZOR') return ICONS.spark;
+    return `<span class="grade-dot ${grade}"></span>`;
   }
 
   private renderFooter() {
@@ -379,7 +402,7 @@ export class HalveApp {
     if (this.mode === 'daily' && this.dailyProgress.completed && !this.roundDone) {
       dock.innerHTML = `
         <button class="btn btn-primary" id="btn-open-summary">View Today's Results</button>
-        <button class="btn btn-secondary" id="btn-try-endless">Play Endless →</button>
+        <button class="btn btn-secondary" id="btn-try-endless">Endless Mode ${ICONS.arrowRight}</button>
       `;
       dock.querySelector('#btn-open-summary')?.addEventListener('click', () => {
         this.openDailySummary(false);
@@ -393,32 +416,48 @@ export class HalveApp {
     if (!this.roundDone || !this.lastResult) {
       const msg =
         this.currentPuzzle.cutsRequired > 1 && this.cutsMade === 1
-          ? 'Nice first cut! Draw one more line to split into 3 equal pieces.'
+          ? 'First cut locked — slice one more line to form 3 equal pieces'
           : this.currentPuzzle.kind === 'cutout'
-            ? 'Drag across the shape — the empty cutout does not count as area.'
-            : 'Drag straight across the shape to make your slice.';
-      dock.innerHTML = `<p class="hint-line">${msg}</p>`;
+            ? 'Drag straight across — the hatched cutout has zero area'
+            : 'Drag straight across the shape to slice';
+      dock.innerHTML = `
+        <div class="hint-pill">
+          <span class="hint-dot"></span>
+          <span>${msg}</span>
+        </div>
+      `;
       return;
     }
 
     const r = this.lastResult;
     const isLastDaily =
       this.mode === 'daily' && this.dailyProgress.results.length >= this.dailyPuzzles.length;
-    const ctaText =
+    const ctaLabel =
       this.mode === 'endless' && this.endlessGameOver
         ? 'See Score'
         : isLastDaily
           ? 'View Results'
-          : 'Next Shape →';
+          : 'Next Shape';
 
-    const splitStr = r.actuals.map((v) => `${v.toFixed(1)}%`).join(' | ');
+    const splitStr = r.actuals.map((v) => `${v.toFixed(1)}%`).join(' / ');
+    const meterPct = Math.max(8, Math.min(100, Math.round(100 - r.error * 8)));
+
     dock.innerHTML = `
       <div class="result-bar">
-        <div class="grade-info">
-          <span class="grade-label ${r.grade}">${gradeEmoji(r.grade)} ${r.grade}</span>
-          <span class="grade-sub">${splitStr} · ±${r.error.toFixed(2)}% err</span>
+        <div class="grade-block">
+          <div class="grade-top">
+            <span class="grade-pill ${r.grade}">${this.gradeIcon(r.grade)} ${r.grade}</span>
+            <span class="grade-splits">${splitStr} · ±${r.error.toFixed(2)}%</span>
+          </div>
+          <div class="precision-meter">
+            <div class="precision-fill ${r.grade}" style="width:${meterPct}%"></div>
+          </div>
         </div>
-        <button class="btn btn-primary" id="btn-next-round">${ctaText}</button>
+        <button class="btn btn-primary" id="btn-next-round">
+          <span>${ctaLabel}</span>
+          ${ICONS.arrowRight}
+          <span class="kbd-hint">↵</span>
+        </button>
       </div>
     `;
     dock.querySelector('#btn-next-round')?.addEventListener('click', () => this.advanceRound());
@@ -470,10 +509,7 @@ export class HalveApp {
     this.dragStart = null;
     this.dragEnd = null;
 
-    if (!start || dist(start, end) < 0.16) {
-      return; // Ignore tiny accidental taps
-    }
-
+    if (!start || dist(start, end) < 0.16) return;
     this.executeCut({ a: start, b: end });
   }
 
@@ -493,7 +529,6 @@ export class HalveApp {
     let anySplit = false;
 
     for (const piece of this.pieces) {
-      // Translate line into piece's local coordinate space (accounts for offset after Cut 1)
       const localLine: CutLine = {
         a: sub(line.a, piece.offset),
         b: sub(line.b, piece.offset),
@@ -511,18 +546,18 @@ export class HalveApp {
       }
 
       anySplit = true;
-      const sepDist = this.currentPuzzle.cutsRequired > 1 && this.cutsMade === 0 ? 0.04 : 0.068;
+      const sepDist = this.currentPuzzle.cutsRequired > 1 && this.cutsMade === 0 ? 0.042 : 0.072;
 
       for (const p of split.posPieces) {
         p.offset = { ...piece.offset };
         p.targetOffset = add(piece.targetOffset, scale(normal, sepDist));
-        p.targetRotation = 0.022;
+        p.targetRotation = 0.024;
         nextPieces.push(p);
       }
       for (const p of split.negPieces) {
         p.offset = { ...piece.offset };
         p.targetOffset = add(piece.targetOffset, scale(normal, -sepDist));
-        p.targetRotation = -0.022;
+        p.targetRotation = -0.024;
         nextPieces.push(p);
       }
       for (const seg of split.cutSegments) {
@@ -536,32 +571,30 @@ export class HalveApp {
     if (!anySplit) {
       sound.playInvalid();
       this.shakeAmount = 0.55;
-      this.showToast('Slice clean across the shape!');
+      this.showToast('Slice straight through the shape');
       return;
     }
 
-    // Reject microscopic sliver clips (< 1.2% of total area)
     const minFraction = Math.min(...nextPieces.map((p) => p.area / this.totalArea));
     if (minFraction < 0.012) {
       sound.playInvalid();
       this.shakeAmount = 0.5;
-      this.showToast('Cut went too close to the edge — try again.');
+      this.showToast('Cut grazed the edge — slice deeper');
       return;
     }
 
-    // Ensure clean expected piece count (prevents accidental 3-piece cut on 2-piece round or 4-piece cross-cut)
     if (nextPieces.length !== expectedPiecesAfterCut) {
       sound.playInvalid();
       this.shakeAmount = 0.6;
       if (this.currentPuzzle.cutsRequired === 2 && nextPieces.length > 3) {
-        this.showToast(`That made ${nextPieces.length} pieces — don't cross the first cut inside!`);
+        this.showToast(`Made ${nextPieces.length} pieces — avoid crossing the first cut inside`);
       } else {
-        this.showToast(`Split made ${nextPieces.length} pieces — aim for a clean ${expectedPiecesAfterCut}-way cut.`);
+        this.showToast(`Split into ${nextPieces.length} pieces — aim for ${expectedPiecesAfterCut}`);
       }
       return;
     }
 
-    // Commit valid cut!
+    // Commit valid cut
     if (this.showGuideHint) {
       this.showGuideHint = false;
       markOnboarded();
@@ -570,10 +603,9 @@ export class HalveApp {
     this.pieces = nextPieces;
     this.cutsMade++;
     this.completedCuts.push(line);
-    this.freezeUntil = performance.now() + 42; // Tactile 42ms hit-stop
+    this.freezeUntil = performance.now() + 42;
     sound.playSlice();
 
-    // If multi-cut puzzle still needs Cut #2
     if (this.cutsMade < this.currentPuzzle.cutsRequired) {
       this.renderer.spawnCutEffects(cutSeamSegments, this.theme, this.currentPuzzle.colorSlot, false);
       this.renderHud();
@@ -581,11 +613,25 @@ export class HalveApp {
       return;
     }
 
-    // Finalize round & score
+    // Compute exact parallel ideal cut reference for 1-cut rounds so player sees how close they were!
+    if (this.currentPuzzle.cutsRequired === 1) {
+      this.idealCut = findParallelIdealCut(
+        this.currentPuzzle.outer,
+        this.currentPuzzle.holes,
+        line,
+        this.currentPuzzle.targets
+      );
+    }
+
     const result = evaluateCut(
       this.currentPuzzle,
       this.pieces.map((p) => p.area)
     );
+    if (result.error <= 0.25) {
+      // On virtually perfect cuts, hide ideal ghost line so the clean split shines
+      this.idealCut = null;
+    }
+
     this.lastResult = result;
     this.roundDone = true;
     this.showPercentages = true;
@@ -602,7 +648,7 @@ export class HalveApp {
       this.renderer.spawnPerfectBurst();
       this.shakeAmount = 0.45;
     } else if (result.grade === 'MISS') {
-      this.shakeAmount = 0.7;
+      this.shakeAmount = 0.65;
     }
 
     if (this.mode === 'daily') {
@@ -648,7 +694,7 @@ export class HalveApp {
       this.endlessScore += Math.round(result.score * streakMult);
       if (result.grade === 'PERFECT' && this.endlessHearts < 3) {
         this.endlessHearts++;
-        this.showToast('💎 PERFECT! +1 Heart restored');
+        this.showToast('PERFECT slice — +1 life restored');
       }
       sound.playResult(result.grade, this.endlessStreak);
       saveBestEndless(this.endlessScore, this.endlessBestRunStreak);
@@ -718,30 +764,36 @@ export class HalveApp {
     const pctHtml =
       typeof p.percentile === 'number' && p.totalPlayers
         ? p.totalPlayers <= 1
-          ? `<span>🌍 First global entry today — you set the bar!</span><strong>#1</strong>`
-          : `<span>🌍 Beat <strong>${Math.round(p.percentile)}%</strong> of ${p.totalPlayers} players today</span><strong>Top ${Math.max(1, Math.round(100 - p.percentile))}%</strong>`
-        : `<span>🌍 Syncing global daily percentile…</span><span>···</span>`;
+          ? `<span class="percentile-left">${ICONS.globe}<span>First global entry today — you set the bar</span></span><strong>#1</strong>`
+          : `<span class="percentile-left">${ICONS.globe}<span>Beat <strong>${Math.round(p.percentile)}%</strong> of ${p.totalPlayers} players</span></span><strong>Top ${Math.max(1, Math.round(100 - p.percentile))}%</strong>`
+        : `<span class="percentile-left">${ICONS.globe}<span>Syncing global daily percentile…</span></span><span>···</span>`;
 
     const rows = p.results
-      .map(
-        (r, i) => `
-      <div class="round-row">
-        <div class="round-row-left">
-          <span>${gradeEmoji(r.grade)}</span>
-          <strong>#${i + 1} ${r.title}</strong>
-        </div>
-        <span class="round-row-splits">${r.actuals.map((v) => `${v.toFixed(1)}%`).join(' | ')} (±${r.error.toFixed(1)}%)</span>
-      </div>`
-      )
+      .map((r, i) => {
+        const barW = Math.max(8, Math.min(100, Math.round(100 - r.error * 8)));
+        return `
+        <div class="round-row">
+          <div class="round-row-top">
+            <div class="round-row-left">
+              <span class="grade-dot ${r.grade}"></span>
+              <strong>0${i + 1} · ${r.title}</strong>
+            </div>
+            <span class="round-row-splits">${r.actuals.map((v) => `${v.toFixed(1)}%`).join(' / ')} · ±${r.error.toFixed(1)}%</span>
+          </div>
+          <div class="round-bar-bg">
+            <div class="round-bar-fill ${r.grade}" style="width:${barW}%"></div>
+          </div>
+        </div>`;
+      })
       .join('');
 
     card.innerHTML = `
       <div class="modal-header">
         <div>
-          <div class="modal-kicker">DAILY #${p.dayNumber} · ${p.dayKey}</div>
+          <div class="modal-kicker">DAILY № ${String(p.dayNumber).padStart(2, '0')} · ${p.dayKey}</div>
           <h2 class="modal-title">${rank.label}</h2>
         </div>
-        <button class="icon-btn" id="btn-close-modal" aria-label="Close">✕</button>
+        <button class="icon-btn" id="btn-close-modal" aria-label="Close">${ICONS.close}</button>
       </div>
 
       <div class="rank-hero">
@@ -752,7 +804,7 @@ export class HalveApp {
             <div class="metric-lbl">Avg Error</div>
           </div>
           <div>
-            <div class="metric-val">🔥 ${streak}</div>
+            <div class="metric-val">${ICONS.flame}${streak}</div>
             <div class="metric-lbl">Streak</div>
           </div>
         </div>
@@ -763,8 +815,8 @@ export class HalveApp {
       <div class="round-breakdown">${rows}</div>
 
       <div class="modal-actions">
-        <button class="btn btn-primary" id="btn-share-card">✂️ Copy Share Card</button>
-        <button class="btn btn-secondary" id="btn-go-endless">Play Endless Mode →</button>
+        <button class="btn btn-primary" id="btn-share-card">${ICONS.copy}<span>Copy Share Card</span></button>
+        <button class="btn btn-secondary" id="btn-go-endless"><span>Play Endless Mode</span>${ICONS.arrowRight}</button>
       </div>
       <div class="countdown-line" id="daily-countdown"></div>
     `;
@@ -777,9 +829,9 @@ export class HalveApp {
       const btn = card.querySelector('#btn-share-card') as HTMLButtonElement;
       try {
         await navigator.clipboard.writeText(text);
-        btn.textContent = '✓ Copied! Paste anywhere';
+        btn.innerHTML = `${ICONS.check}<span>Copied! Ready to paste</span>`;
         setTimeout(() => {
-          btn.textContent = '✂️ Copy Share Card';
+          btn.innerHTML = `${ICONS.copy}<span>Copy Share Card</span>`;
         }, 2200);
       } catch {
         window.prompt('Copy your HALVE result:', text);
@@ -798,7 +850,7 @@ export class HalveApp {
       const hrs = Math.floor(ms / 3600000);
       const mins = Math.floor((ms % 3600000) / 60000);
       const secs = Math.floor((ms % 60000) / 1000);
-      el.textContent = `Next daily shapes in ${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')} UTC`;
+      el.textContent = `NEXT DAILY SHAPES IN ${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')} UTC`;
     };
     update();
     this.countdownTimer = window.setInterval(update, 1000);
@@ -819,14 +871,14 @@ export class HalveApp {
           <div class="modal-kicker">ENDLESS RUN COMPLETE</div>
           <h2 class="modal-title">${this.endlessScore.toLocaleString()} pts</h2>
         </div>
-        <button class="icon-btn" id="btn-close-modal" aria-label="Close">✕</button>
+        <button class="icon-btn" id="btn-close-modal" aria-label="Close">${ICONS.close}</button>
       </div>
 
       <div class="rank-hero">
         <div class="rank-letter">Lv.${this.endlessLevel}</div>
         <div class="rank-metrics">
           <div>
-            <div class="metric-val">🔥 ${this.endlessBestRunStreak}</div>
+            <div class="metric-val">${ICONS.flame}${this.endlessBestRunStreak}</div>
             <div class="metric-lbl">Max Streak</div>
           </div>
           <div>
@@ -846,13 +898,13 @@ export class HalveApp {
           value="${savedNick.replace(/"/g, '&quot;')}"
         />
         <button class="btn btn-primary" type="submit" id="btn-submit-lb">
-          ${this.endlessSubmitted ? 'Saved ✓' : 'Post'}
+          ${this.endlessSubmitted ? `${ICONS.check}<span>Saved</span>` : 'Post'}
         </button>
       </form>
 
       <div class="modal-actions">
         <button class="btn btn-primary" id="btn-play-again">Play Again</button>
-        <button class="btn btn-secondary" id="btn-view-lb">View Global Leaderboard 🏆</button>
+        <button class="btn btn-secondary" id="btn-view-lb">${ICONS.trophy}<span>Global Leaderboard</span></button>
       </div>
     `;
 
@@ -881,8 +933,8 @@ export class HalveApp {
       });
       if (ok) {
         this.endlessSubmitted = true;
-        btn.textContent = 'Saved ✓';
-        this.showToast('Score posted to global leaderboard!');
+        btn.innerHTML = `${ICONS.check}<span>Saved</span>`;
+        this.showToast('Score posted to global leaderboard');
       } else {
         btn.textContent = 'Retry';
       }
@@ -914,20 +966,20 @@ export class HalveApp {
     const card = this.root.querySelector('#modal-card') as HTMLElement;
     const dailyBanner =
       this.todayGlobalPlayers > 0 && this.todayGlobalAvg !== null
-        ? `<span>Daily #${this.dayNumber}: <strong>${this.todayGlobalPlayers}</strong> players</span><strong>Avg ±${this.todayGlobalAvg.toFixed(2)}%</strong>`
-        : `<span>Daily #${this.dayNumber} live worldwide</span><strong>5 shapes</strong>`;
+        ? `<span class="percentile-left">${ICONS.globe}<span>Daily № ${String(this.dayNumber).padStart(2, '0')} · <strong>${this.todayGlobalPlayers}</strong> players</span></span><strong>±${this.todayGlobalAvg.toFixed(2)}% avg</strong>`
+        : `<span class="percentile-left">${ICONS.globe}<span>Daily № ${String(this.dayNumber).padStart(2, '0')} live worldwide</span></span><strong>5 shapes</strong>`;
 
     const listHtml = loading
-      ? `<p class="hint-line" style="padding: 18px 0;">Loading global scores…</p>`
+      ? `<p class="countdown-line" style="padding: 18px 0;">Loading global scores…</p>`
       : this.leaderboardEntries.length === 0
-        ? `<p class="hint-line" style="padding: 18px 0;">No Endless scores yet — claim the #1 spot!</p>`
+        ? `<p class="countdown-line" style="padding: 18px 0;">No Endless scores yet — claim the #1 spot.</p>`
         : this.leaderboardEntries
             .map(
               (entry, idx) => `
           <div class="lb-item">
             <span class="lb-rank">#${idx + 1}</span>
             <span class="lb-name">${escapeHtml(entry.nickname)}</span>
-            <span class="lb-meta">🔥${entry.streak} · ±${entry.avg_error.toFixed(1)}%</span>
+            <span class="lb-meta">${ICONS.flame}${entry.streak} · ±${entry.avg_error.toFixed(1)}%</span>
             <span class="lb-score">${entry.score.toLocaleString()}</span>
           </div>`
             )
@@ -939,7 +991,7 @@ export class HalveApp {
           <div class="modal-kicker">WORLDWIDE PRECISION</div>
           <h2 class="modal-title">Leaderboard</h2>
         </div>
-        <button class="icon-btn" id="btn-close-modal" aria-label="Close">✕</button>
+        <button class="icon-btn" id="btn-close-modal" aria-label="Close">${ICONS.close}</button>
       </div>
 
       <div class="percentile-banner">${dailyBanner}</div>
@@ -975,6 +1027,9 @@ export class HalveApp {
 
       if (now >= this.freezeUntil) {
         this.renderer.update(dt, this.pieces);
+        if (this.entranceProgress < 1) {
+          this.entranceProgress = Math.min(1, this.entranceProgress + dt * 3.1);
+        }
         if (this.showPercentages && this.revealProgress < 1) {
           this.revealProgress = Math.min(1, this.revealProgress + dt * 2.8);
         }
@@ -993,9 +1048,12 @@ export class HalveApp {
             ? { a: this.dragStart, b: this.dragEnd }
             : null,
         completedCuts: this.completedCuts,
+        idealCut: this.idealCut,
         showPercentages: this.showPercentages,
         revealProgress: this.revealProgress,
+        entranceProgress: this.entranceProgress,
         isPerfect: this.lastResult?.grade === 'PERFECT',
+        grade: this.lastResult?.grade ?? null,
         showGuideHint: this.showGuideHint,
         shakeAmount: this.shakeAmount,
       });
